@@ -30,7 +30,7 @@ test("summarize input embeds the rendered transcript", () => {
     { role: "user", text: "let's ship friday" },
     { role: "assistant", text: "sounds good" },
   ]);
-  assert.match(input, /Summarize this voice conversation/);
+  assert.match(input, /ready-to-use prompt/);
   assert.match(input, /User: let's ship friday/);
   assert.match(input, /Assistant: sounds good/);
 });

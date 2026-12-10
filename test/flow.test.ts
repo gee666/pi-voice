@@ -586,3 +586,52 @@ test("talk: Enter commits the last user turn and ignores the unplayed reply", as
   assert.match(fake.modelCalls[0]?.userInput ?? "", /last thing I said/);
   assert.doesNotMatch(fake.modelCalls[0]?.userInput ?? "", /reply nobody heard/);
 });
+
+// ------------------------------------------- no detail loss / ordering
+
+test("prompt: segments keep speaking order and failed segments keep partial text", async () => {
+  const fake = makeCommittingDeps();
+  const controller = new VoiceController(fake.deps);
+  await controller.startPrompt();
+  const h = fake.sessions[0].handlers;
+
+  h.onInputCommitted?.("item-1");
+  h.onInputCommitted?.("item-2");
+  h.onInputCommitted?.("item-3");
+  h.onUserTranscriptDone?.("second part", "item-2"); // completes out of order
+  h.onUserTranscriptDone?.("first part", "item-1");
+  h.onUserTranscriptDelta?.("third part partial", "item-3");
+  h.onUserTranscriptFailed?.("boom", "item-3");
+
+  controller.handleEnter();
+  await tick(150);
+  assert.match(fake.modelCalls[0]?.userInput ?? "", /first part second part third part partial/);
+});
+
+test("prompt: dictation session never auto-starts model responses", async () => {
+  const fake = makeDeps();
+  const controller = new VoiceController(fake.deps);
+  await controller.startPrompt();
+  assert.equal(fake.connectOptions[0].autoRespond, false);
+  controller.handleEscape();
+});
+
+test("talk: user turn keeps its slot before the assistant reply even if transcribed late", async () => {
+  const fake = makeCommittingDeps();
+  const controller = new VoiceController(fake.deps);
+  await controller.startTalk();
+  const h = fake.sessions[0].handlers;
+
+  h.onInputCommitted?.("u1");
+  h.onAssistantTranscriptDone?.("Use Postgres.");
+  h.onUserTranscriptDone?.("Which database should we use?", "u1");
+  h.onInputCommitted?.("u2");
+  h.onUserTranscriptDelta?.("Okay, Postgres it is", "u2");
+  h.onUserTranscriptFailed?.("boom", "u2"); // never completes
+
+  controller.handleEnter();
+  await tick(150);
+  const input = fake.modelCalls[0]?.userInput ?? "";
+  assert.ok(input.indexOf("Which database") < input.indexOf("Use Postgres"), input);
+  assert.match(input, /Okay, Postgres it is/);
+});

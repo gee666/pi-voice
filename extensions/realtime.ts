@@ -15,17 +15,18 @@ export interface RealtimeSocket {
 export type RealtimeSocketFactory = (url: string, options: { headers: Record<string, string> }) => RealtimeSocket | Promise<RealtimeSocket>;
 
 export interface RealtimeHandlers {
-  onUserTranscriptDelta?(text: string): void;
-  onUserTranscriptDone?(text: string): void;
+  /** itemId identifies the committed audio item the text belongs to. */
+  onUserTranscriptDelta?(text: string, itemId?: string): void;
+  onUserTranscriptDone?(text: string, itemId?: string): void;
   onAssistantTranscriptDelta?(text: string): void;
   onAssistantTranscriptDone?(text: string): void;
   onAudioChunk?(pcm: Buffer): void;
   onSpeechStarted?(): void;
   onSpeechStopped?(): void;
   /** The input audio buffer was committed (by server VAD or commitInput()). */
-  onInputCommitted?(): void;
+  onInputCommitted?(itemId?: string): void;
   /** Transcription of a committed input item failed. */
-  onUserTranscriptFailed?(message: string): void;
+  onUserTranscriptFailed?(message: string, itemId?: string): void;
   /** A manual commit was rejected because the buffer was (nearly) empty. */
   onEmptyCommit?(): void;
   onResponseDone?(): void;
@@ -40,6 +41,8 @@ export interface RealtimeConnectOptions {
   voice: string;
   instructions: string;
   outputModalities?: Array<"audio" | "text">;
+  /** Let server VAD start a model response after each user turn. Default true. */
+  autoRespond?: boolean;
   transcriptionModel?: string;
   sampleRate?: number;
   headers?: Record<string, string>;
@@ -209,7 +212,7 @@ export class RealtimeVoiceSession {
         input: {
           format: { type: "audio/pcm", rate: options.sampleRate ?? 24000 },
           transcription: { model: options.transcriptionModel ?? "gpt-4o-transcribe" },
-          turn_detection: { type: "server_vad" },
+          turn_detection: { type: "server_vad", create_response: options.autoRespond ?? true },
         },
         output: { voice: options.voice || "marin" },
       },
@@ -278,12 +281,13 @@ export class RealtimeVoiceSession {
     }
     const type = typeof message.type === "string" ? message.type : "";
     const h = this.handlers;
+    const itemId = typeof message.item_id === "string" ? message.item_id : undefined;
     switch (type) {
       case "conversation.item.input_audio_transcription.delta":
-        if (typeof message.delta === "string") h.onUserTranscriptDelta?.(message.delta);
+        if (typeof message.delta === "string") h.onUserTranscriptDelta?.(message.delta, itemId);
         break;
       case "conversation.item.input_audio_transcription.completed":
-        if (typeof message.transcript === "string") h.onUserTranscriptDone?.(message.transcript);
+        if (typeof message.transcript === "string") h.onUserTranscriptDone?.(message.transcript, itemId);
         break;
       case "response.output_audio_transcript.delta":
         if (typeof message.delta === "string") h.onAssistantTranscriptDelta?.(message.delta);
@@ -303,11 +307,11 @@ export class RealtimeVoiceSession {
         h.onSpeechStopped?.();
         break;
       case "input_audio_buffer.committed":
-        h.onInputCommitted?.();
+        h.onInputCommitted?.(itemId);
         break;
       case "conversation.item.input_audio_transcription.failed": {
         const error = message.error as { message?: string } | undefined;
-        h.onUserTranscriptFailed?.(error?.message ?? "Transcription failed");
+        h.onUserTranscriptFailed?.(error?.message ?? "Transcription failed", itemId);
         break;
       }
       case "response.done":

@@ -58,6 +58,8 @@ export interface VoiceFlowDeps {
     voice: string;
     instructions: string;
     outputModalities: Array<"audio" | "text">;
+    /** False for dictation: transcribe only, never start a model response. */
+    autoRespond?: boolean;
     transcriptionModel: string;
     handlers: RealtimeHandlers;
     wsFactory?: RealtimeSocketFactory;
@@ -93,6 +95,52 @@ const MIN_COMMIT_BYTES = 4800;
 /** Upper bound on waiting for the last transcription after stopping. */
 const FLUSH_TIMEOUT_MS = 10000;
 const FLUSH_POLL_MS = 50;
+
+/**
+ * Dictation transcript assembled per committed audio item, in speaking order.
+ * Completed text wins; an item that never completes keeps its partial deltas,
+ * so no spoken segment is ever dropped.
+ */
+export class DictationTranscript {
+  private readonly order: string[] = [];
+  private readonly items = new Map<string, { partial: string; final?: string }>();
+  private anon = 0;
+
+  private item(itemId: string | undefined): { partial: string; final?: string } {
+    const id = itemId ?? `anon-${this.anon}`;
+    let entry = this.items.get(id);
+    if (!entry) {
+      entry = { partial: "" };
+      this.items.set(id, entry);
+      this.order.push(id);
+    }
+    return entry;
+  }
+
+  /** Register the item at commit time so its position follows speaking order. */
+  committed(itemId: string | undefined): void {
+    if (itemId) this.item(itemId);
+  }
+
+  delta(itemId: string | undefined, text: string): void {
+    this.item(itemId).partial += text;
+  }
+
+  done(itemId: string | undefined, text: string): void {
+    this.item(itemId).final = text;
+    if (!itemId) this.anon += 1;
+  }
+
+  text(): string {
+    return this.order
+      .map((id) => {
+        const entry = this.items.get(id)!;
+        return (entry.final !== undefined && entry.final.trim() ? entry.final : entry.partial).trim();
+      })
+      .filter(Boolean)
+      .join(" ");
+  }
+}
 
 /**
  * Tracks input audio that has not been transcribed yet, so stopping does not
@@ -164,33 +212,33 @@ export class VoiceController {
     const state: ActiveVoice = { mode: "prompt", lastActivityAt: this.now(), finished: false };
     this.active = state;
 
-    let rawUser = "";
-    let completedSegments: string[] = [];
-    let sawDone = false;
+    const transcript = new DictationTranscript();
     const input = new InputTracker();
 
     try {
       const session = await this.connectForMode(state, DICTATION_INSTRUCTIONS, ["text"], {
-        onUserTranscriptDelta: (text) => {
-          rawUser += text;
+        onUserTranscriptDelta: (text, itemId) => {
+          transcript.delta(itemId, text);
           this.markActivity(state);
         },
-        onUserTranscriptDone: (text) => {
-          sawDone = true;
-          if (text.trim()) completedSegments.push(text.trim());
+        onUserTranscriptDone: (text, itemId) => {
+          transcript.done(itemId, text);
           input.transcriptSettled();
           this.markActivity(state);
         },
         onUserTranscriptFailed: (message) => {
           input.transcriptSettled();
-          this.deps.ui.notify(`Transcription failed: ${message}`, "warning");
+          this.deps.ui.notify(`Transcription of one segment failed (${message}); using its partial text.`, "warning");
         },
-        onInputCommitted: () => input.committed(),
+        onInputCommitted: (itemId) => {
+          transcript.committed(itemId);
+          input.committed();
+        },
         onEmptyCommit: () => input.emptyCommit(),
         onSpeechStarted: () => this.markActivity(state),
         onSpeechStopped: () => this.markActivity(state),
         onError: (message) => this.deps.ui.notify(`Voice error: ${message}`, "error"),
-      });
+      }, false);
       if (!session) return; // connect failed; warning already shown
       state.session = session;
 
@@ -213,9 +261,7 @@ export class VoiceController {
       state.recorder = recorder;
 
       this.showListeningWidget(state, "🎙️ Listening — speak now");
-      const finalize = () => this.finalizePrompt(state, input, () => ({
-        transcript: sawDone && completedSegments.length > 0 ? completedSegments.join(" ") : rawUser.trim(),
-      }));
+      const finalize = () => this.finalizePrompt(state, input, () => ({ transcript: transcript.text() }));
       state.finalize = finalize;
       this.startWatchdog(state, finalize);
     } catch (error) {
@@ -311,14 +357,31 @@ export class VoiceController {
     this.active = state;
 
     const turns: TranscriptTurn[] = [];
-    let currentUser = "";
     let currentAssistant = "";
     const input = new InputTracker();
+    // User turns get their slot when the audio is committed (before the
+    // assistant replies), so late transcriptions keep conversation order.
+    const userTurns = new Map<string, { turn: TranscriptTurn; partial: string; final: boolean }>();
+    let anonUser = 0;
+    const userTurn = (itemId: string | undefined) => {
+      const id = itemId ?? `anon-${anonUser}`;
+      let entry = userTurns.get(id);
+      if (!entry) {
+        entry = { turn: { role: "user", text: "" }, partial: "", final: false };
+        userTurns.set(id, entry);
+        turns.push(entry.turn);
+      }
+      return entry;
+    };
 
     const flushUser = () => {
-      const text = currentUser.trim();
-      currentUser = "";
-      if (text) turns.push({ role: "user", text });
+      // Segments that never completed keep their partial transcription.
+      for (const entry of userTurns.values()) {
+        if (!entry.final || !entry.turn.text.trim()) entry.turn.text = entry.partial.trim();
+      }
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (!turns[i].text.trim()) turns.splice(i, 1);
+      }
     };
     const flushAssistant = () => {
       const text = currentAssistant.trim();
@@ -342,20 +405,23 @@ export class VoiceController {
       state.player = player;
 
       const session = await this.connectForMode(state, TALK_INSTRUCTIONS, ["audio"], {
-        onUserTranscriptDelta: (text) => {
-          currentUser += text;
+        onUserTranscriptDelta: (text, itemId) => {
+          userTurn(itemId).partial += text;
           this.markActivity(state);
         },
-        onUserTranscriptDone: (text) => {
-          if (text.trim()) {
-            currentUser = "";
-            turns.push({ role: "user", text: text.trim() });
-          }
+        onUserTranscriptDone: (text, itemId) => {
+          const entry = userTurn(itemId);
+          entry.turn.text = text.trim();
+          entry.final = true;
+          if (!itemId) anonUser += 1;
           input.transcriptSettled();
           this.markActivity(state);
         },
         onUserTranscriptFailed: () => input.transcriptSettled(),
-        onInputCommitted: () => input.committed(),
+        onInputCommitted: (itemId) => {
+          if (itemId) userTurn(itemId);
+          input.committed();
+        },
         onEmptyCommit: () => input.emptyCommit(),
         onAssistantTranscriptDelta: (text) => {
           if (state.finished) return; // reply to the final commit is never played
@@ -452,6 +518,7 @@ export class VoiceController {
     instructions: string,
     outputModalities: Array<"audio" | "text">,
     handlers: RealtimeHandlers,
+    autoRespond = true,
   ): Promise<SessionLike | null> {
     const config = this.deps.config;
     const auth = await resolveVoiceAuth(this.deps.registry, config.provider);
@@ -469,6 +536,7 @@ export class VoiceController {
         voice: config.voice,
         instructions,
         outputModalities,
+        autoRespond,
         transcriptionModel: config.transcriptionModel,
         handlers,
       });
