@@ -10,7 +10,7 @@ export interface PiVoiceConfig {
   provider: string;
   /** Max seconds of silence before listening always stops. */
   maxWaitSeconds: number;
-  /** Model used to format / summarize transcripts. */
+  /** Model used to clean up dictated transcripts (config key "summary-model"). */
   summaryModel: string;
   /** Realtime voice model. */
   voiceModel: string;
@@ -48,16 +48,18 @@ export interface LoadConfigOptions {
   configDirName?: string;
   /** Project-local config files are only honored when the project is trusted. */
   projectTrusted?: boolean;
+  /** pi's global agent dir (getAgentDir()); defaults to <home>/<configDirName>/agent. */
+  agentDir?: string;
   readFile?: (path: string) => string;
   fileExists?: (path: string) => boolean;
 }
 
 /** Ordered config candidate paths; the first existing file wins. */
-export function configCandidatePaths(cwd: string, home: string, configDirName = ".pi"): string[] {
+export function configCandidatePaths(cwd: string, home: string, configDirName = ".pi", agentDir?: string): string[] {
   return [
     join(cwd, "pi-voice.json"),
     join(cwd, configDirName, "pi-voice.json"),
-    join(home, configDirName, "agent", "pi-voice.json"),
+    join(agentDir ?? join(home, configDirName, "agent"), "pi-voice.json"),
     join(home, configDirName, "pi-voice.json"),
   ];
 }
@@ -141,9 +143,10 @@ export function parseConfig(raw: RawConfig, warnings: string[]): PiVoiceConfig {
 }
 
 /**
- * Load pi-voice.json from the first candidate location. Project-local files
- * are skipped when the project is not trusted. Never throws: bad JSON or bad
- * fields produce warnings and fall back to defaults.
+ * Load pi-voice.json from the first usable candidate location. Project-local
+ * files are skipped when the project is not trusted. Never throws: a file with
+ * bad JSON is skipped with a warning (the next candidate is tried), and bad
+ * fields produce warnings and keep their defaults.
  */
 export function loadConfig(
   cwd: string,
@@ -156,22 +159,22 @@ export function loadConfig(
   const readFile = options.readFile ?? ((p: string) => readFileSync(p, "utf8"));
   const warnings: string[] = [];
 
-  const candidates = configCandidatePaths(cwd, home, configDirName);
+  const candidates = configCandidatePaths(cwd, home, configDirName, options.agentDir);
   // The first two candidates are project-local; only honor them for trusted projects.
   const allowed = projectTrusted ? candidates : candidates.slice(2);
 
   for (const path of allowed) {
-    if (!fileExists(path)) continue;
     let parsed: unknown;
     try {
+      if (!fileExists(path)) continue;
       parsed = JSON.parse(readFile(path));
     } catch (error) {
-      warnings.push(`pi-voice.json at ${path} is not valid JSON (${error instanceof Error ? error.message : String(error)}); using defaults.`);
-      return { config: { ...DEFAULT_CONFIG }, sourcePath: path, warnings };
+      warnings.push(`pi-voice.json at ${path} is not valid JSON (${error instanceof Error ? error.message : String(error)}); ignoring it.`);
+      continue;
     }
     if (!isPlainObject(parsed)) {
-      warnings.push(`pi-voice.json at ${path} must be a JSON object; using defaults.`);
-      return { config: { ...DEFAULT_CONFIG }, sourcePath: path, warnings };
+      warnings.push(`pi-voice.json at ${path} must be a JSON object; ignoring it.`);
+      continue;
     }
     return { config: parseConfig(parsed, warnings), sourcePath: path, warnings };
   }

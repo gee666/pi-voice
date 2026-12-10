@@ -1,21 +1,16 @@
 /**
  * Voice provider auth resolution and realtime endpoint URL derivation.
  */
+import type { Api, AssistantMessage, AuthResult, Context, Model } from "@earendil-works/pi-ai";
 import type { PiVoiceConfig } from "./config.ts";
 
-/** Request auth for a provider (pi-ai `ModelAuth`). */
-export interface VoiceModelAuth {
-  apiKey?: string;
-  baseUrl?: string;
-  headers?: Record<string, string>;
-}
-
-/** Minimal slice of the pi ModelRegistry the voice extension needs. */
+/** Slice of the pi ModelRegistry the voice extension needs (real pi types). */
 export interface VoiceModelRegistry {
   /** Resolves to pi-ai `AuthResult`: the usable credentials live under `.auth`. */
-  getProviderAuth(provider: string): Promise<{ auth?: VoiceModelAuth; source?: string } | undefined>;
-  find(provider: string, modelId: string): unknown | undefined;
-  complete(model: unknown, context: unknown): Promise<unknown>;
+  getProviderAuth(provider: string): Promise<AuthResult | undefined>;
+  find(provider: string, modelId: string): Model<Api> | undefined;
+  /** Never rejects for model failures: errors come back as `stopReason: "error"`. */
+  complete(model: Model<Api>, context: Context, options?: { signal?: AbortSignal }): Promise<AssistantMessage>;
 }
 
 export interface VoiceAuthResolution {
@@ -26,8 +21,22 @@ export interface VoiceAuthResolution {
   error?: string;
 }
 
+/** Providers whose tokens are valid for the public OpenAI realtime API. */
+export const OPENAI_REALTIME_PROVIDERS = new Set(["openai", "openai-codex"]);
+const OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime";
+
 function missingProviderMessage(provider: string): string {
   return `Voice provider not found: provider "${provider}" has no usable token. Log in to it (for example with /login) or set "provider" in pi-voice.json.`;
+}
+
+/** Drop `null` entries (pi uses them to remove a header) so the rest can be sent as-is. */
+function sanitizeHeaders(headers: Record<string, string | null> | undefined): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (typeof value === "string") result[name] = value;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 /**
@@ -35,10 +44,10 @@ function missingProviderMessage(provider: string): string {
  * Works for OAuth (subscription) and API-key providers alike.
  */
 export async function resolveVoiceAuth(
-  registry: VoiceModelRegistry,
+  registry: Pick<VoiceModelRegistry, "getProviderAuth">,
   provider: string,
 ): Promise<VoiceAuthResolution> {
-  let auth: VoiceModelAuth | undefined;
+  let auth: AuthResult["auth"] | undefined;
   try {
     auth = (await registry.getProviderAuth(provider))?.auth;
   } catch (error) {
@@ -51,55 +60,60 @@ export async function resolveVoiceAuth(
     ok: true,
     token: auth.apiKey,
     baseUrl: auth.baseUrl,
-    headers: auth.headers,
+    headers: sanitizeHeaders(auth.headers),
   };
 }
 
 /** True when the provider has a usable token (for startup warnings). */
-export async function providerHasVoiceAuth(registry: VoiceModelRegistry, provider: string): Promise<boolean> {
+export async function providerHasVoiceAuth(
+  registry: Pick<VoiceModelRegistry, "getProviderAuth">,
+  provider: string,
+): Promise<boolean> {
   const result = await resolveVoiceAuth(registry, provider);
   return result.ok;
 }
 
-function toWebSocketScheme(url: URL): void {
-  if (url.protocol === "https:") url.protocol = "wss:";
-  else if (url.protocol === "http:") url.protocol = "ws:";
-  else if (url.protocol !== "wss:" && url.protocol !== "ws:") url.protocol = "wss:";
+function withModel(base: string, model: string): string | undefined {
+  try {
+    const url = new URL(base.replace(/^http:/, "ws:").replace(/^https:/, "wss:"));
+    if (url.protocol !== "ws:" && url.protocol !== "wss:") return undefined;
+    if (!url.searchParams.has("model")) url.searchParams.set("model", model);
+    return url.toString();
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * Derive the realtime WebSocket URL.
+ * Derive the realtime WebSocket URL, or undefined when there is no safe one.
  * - An explicit "realtime-url" config wins.
- * - Known OpenAI providers (openai, openai-codex) use the public realtime API.
- * - Anything else is derived from the provider's baseUrl (http(s) -> ws(s),
- *   /v1 ensured, /realtime appended).
+ * - openai / openai-codex use the public OpenAI realtime API.
+ * - Any other provider is derived from its own baseUrl (http(s) -> ws(s),
+ *   /v1 ensured, /realtime appended). Its token is never sent to OpenAI.
  */
-export function deriveRealtimeUrl(provider: string, auth: { baseUrl?: string }, config: Pick<PiVoiceConfig, "realtimeUrl">, model: string): string {
-  let base: string;
+export function deriveRealtimeUrl(
+  provider: string,
+  auth: { baseUrl?: string },
+  config: Pick<PiVoiceConfig, "realtimeUrl">,
+  model: string,
+): string | undefined {
   const configured = config.realtimeUrl?.trim();
-  if (configured) {
-    base = configured;
-  } else if (provider === "openai" || provider === "openai-codex") {
-    base = "https://api.openai.com/v1/realtime";
-  } else if (auth.baseUrl) {
-    try {
-      const url = new URL(auth.baseUrl);
-      toWebSocketScheme(url);
-      let path = url.pathname.replace(/\/+$/, "");
-      if (!path.endsWith("/realtime") && !path.endsWith("/live")) {
-        if (!/\/v\d+$/.test(path)) path = `${path}/v1`;
-        path = `${path}/realtime`;
-      }
-      url.pathname = path;
-      base = url.toString();
-    } catch {
-      base = "https://api.openai.com/v1/realtime";
+  if (configured) return withModel(configured, model);
+  if (OPENAI_REALTIME_PROVIDERS.has(provider)) return withModel(OPENAI_REALTIME_URL, model);
+  if (!auth.baseUrl) return undefined;
+  try {
+    const url = new URL(auth.baseUrl);
+    if (url.protocol !== "https:" && url.protocol !== "http:" && url.protocol !== "wss:" && url.protocol !== "ws:") {
+      return undefined;
     }
-  } else {
-    base = "https://api.openai.com/v1/realtime";
+    let path = url.pathname.replace(/\/+$/, "");
+    if (!path.endsWith("/realtime") && !path.endsWith("/live")) {
+      if (!/\/v\d+$/.test(path)) path = `${path}/v1`;
+      path = `${path}/realtime`;
+    }
+    url.pathname = path;
+    return withModel(url.toString(), model);
+  } catch {
+    return undefined;
   }
-
-  const url = new URL(base.replace(/^http:/, "ws:").replace(/^https:/, "wss:"));
-  if (!url.searchParams.has("model")) url.searchParams.set("model", model);
-  return url.toString();
 }

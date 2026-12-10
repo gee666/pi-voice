@@ -8,13 +8,14 @@ import { spawn } from "node:child_process";
 
 export interface ChildLike {
   stdout: NodeJS.ReadableStream | null;
+  stderr?: NodeJS.ReadableStream | null;
   stdin: {
     write(chunk: Buffer): boolean;
     end(): void;
     on(event: string, callback: (...args: never[]) => void): void;
   } | null;
   on(event: string, callback: (...args: never[]) => void): void;
-  kill(): void;
+  kill(signal?: NodeJS.Signals): void;
 }
 
 export type SpawnLike = (command: string, args: string[]) => ChildLike;
@@ -33,6 +34,11 @@ export interface AudioIoOptions {
   startupGraceMs?: number;
   ffmpegCommand?: string;
 }
+
+/** Bound on the stderr text kept for diagnostics. */
+const STDERR_LIMIT = 4096;
+/** Default bound on draining the mic after a graceful stop. */
+const DEFAULT_DRAIN_MS = 500;
 
 function backendsFor(options: AudioIoOptions): AudioBackend[] {
   if (options.backend === "pulse" || options.backend === "alsa") return [options.backend];
@@ -65,38 +71,101 @@ function playerArgs(backend: AudioBackend, options: AudioIoOptions): string[] {
   ];
 }
 
-/** Wait briefly; resolve true if the child is still alive (backend works). */
-function survivesStartup(child: ChildLike, graceMs: number): Promise<{ alive: boolean; stderr: string }> {
+interface StartupResult {
+  alive: boolean;
+  stderr: string;
+  /** Spawn error (e.g. ENOENT when ffmpeg is missing). */
+  spawnError?: NodeJS.ErrnoException;
+}
+
+/** Wait briefly; resolve alive=true if the child is still running (backend works). */
+function survivesStartup(child: ChildLike, graceMs: number): Promise<StartupResult> {
   return new Promise((resolve) => {
     let stderr = "";
     let alive = true;
-    child.on("error", () => { alive = false; });
+    let collecting = true;
+    let spawnError: NodeJS.ErrnoException | undefined;
+    child.on("error", (error: unknown) => {
+      alive = false;
+      spawnError = error as NodeJS.ErrnoException;
+    });
     child.on("exit", () => { alive = false; });
-    // Collect stderr for diagnostics without failing on normal output.
-    const stream = (child as { stderr?: NodeJS.ReadableStream }).stderr;
+    // Always drain stderr so ffmpeg can never block on a full pipe, but only
+    // keep (a bounded amount of) text during startup for diagnostics.
+    const stream = child.stderr;
     if (stream && typeof stream.on === "function") {
-      stream.on("data", (chunk: unknown) => { stderr += String(chunk); });
+      stream.on("data", (chunk: unknown) => {
+        if (!collecting) return;
+        stderr = (stderr + String(chunk)).slice(-STDERR_LIMIT);
+      });
     }
-    setTimeout(() => resolve({ alive, stderr }), graceMs);
+    setTimeout(() => {
+      collecting = false;
+      resolve({ alive, stderr, spawnError });
+    }, graceMs);
   });
+}
+
+function describeFailure(startup: StartupResult, command: string): string {
+  if (startup.spawnError?.code === "ENOENT") return `ENOENT:${command}`;
+  if (startup.spawnError) return startup.spawnError.message;
+  return startup.stderr.trim().split("\n").slice(-2).join(" ").slice(0, 200);
+}
+
+function startupError(kind: "input" | "output", lastFailure: string): Error {
+  if (lastFailure.startsWith("ENOENT:")) {
+    const command = lastFailure.slice("ENOENT:".length);
+    return new Error(`"${command}" was not found. Install ffmpeg and make sure it is on your PATH.`);
+  }
+  return new Error(
+    `No working audio ${kind} backend found (tried pulse, alsa).${lastFailure ? ` Last error: ${lastFailure}` : ""}`,
+  );
+}
+
+/** Grace period after SIGTERM before ffmpeg is force-killed. */
+const KILL_GRACE_MS = 1000;
+
+/**
+ * Terminate ffmpeg reliably. ffmpeg only checks for SIGTERM between reads, so a
+ * player blocked on an idle stdin pipe (or a mic on a stalled device) would
+ * otherwise run forever: close stdin, send SIGTERM, then SIGKILL if needed.
+ */
+function terminate(child: ChildLike, hasExited: () => boolean): void {
+  try { (child.stdin as { destroy?: () => void } | null)?.destroy?.(); } catch { /* ignore */ }
+  try { child.kill("SIGTERM"); } catch { /* ignore */ }
+  const timer = setTimeout(() => {
+    if (!hasExited()) {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    }
+  }, KILL_GRACE_MS);
+  timer.unref?.();
+}
+
+function exitDescription(code: unknown, signal: unknown): string {
+  return signal ? `signal ${String(signal)}` : `exit ${String(code)}`;
 }
 
 /** Streaming microphone recorder emitting raw PCM chunks. */
 export class MicRecorder {
   private stopped = false;
+  private stopping = false;
+  private exited = false;
+  private readonly exitWaiters: Array<() => void> = [];
   private readonly child: ChildLike;
   private readonly onError?: (message: string) => void;
 
   private constructor(child: ChildLike, onError?: (message: string) => void) {
     this.child = child;
     this.onError = onError;
-    child.on("exit", (code: unknown) => {
-      if (!this.stopped && Number(code) !== 0) {
-        this.onError?.(`Microphone capture stopped unexpectedly (exit ${String(code)}).`);
+    child.on("exit", (code: unknown, signal: unknown) => {
+      this.exited = true;
+      for (const resolve of this.exitWaiters.splice(0)) resolve();
+      if (!this.stopped && !this.stopping && (code !== 0 || signal)) {
+        this.onError?.(`Microphone capture stopped unexpectedly (${exitDescription(code, signal)}).`);
       }
     });
     child.on("error", (error: unknown) => {
-      if (!this.stopped) this.onError?.(`Microphone error: ${error instanceof Error ? error.message : String(error)}`);
+      if (!this.stopped && !this.stopping) this.onError?.(`Microphone error: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
 
@@ -117,40 +186,76 @@ export class MicRecorder {
           stdout.on("data", (chunk: unknown) => {
             if (!recorder.stopped && Buffer.isBuffer(chunk)) options.onChunk?.(chunk);
           });
+          stdout.on("end", () => {
+            recorder.exited = true;
+            for (const resolve of recorder.exitWaiters.splice(0)) resolve();
+          });
         }
         return recorder;
       }
-      lastFailure = startup.stderr.trim().split("\n").slice(-2).join(" ").slice(0, 200);
+      lastFailure = describeFailure(startup, command);
       try { child.kill(); } catch { /* ignore */ }
+      if (lastFailure.startsWith("ENOENT:")) break; // no point trying another backend
     }
 
-    throw new Error(
-      `No working audio input backend found (tried pulse, alsa).${lastFailure ? ` Last error: ${lastFailure}` : ""}`,
-    );
+    throw startupError("input", lastFailure);
   }
 
+  /** Stop immediately and drop any audio still in flight. */
   stop(): void {
+    if (this.stopped) return;
     this.stopped = true;
-    try { this.child.kill(); } catch { /* ignore */ }
+    terminate(this.child, () => this.exited);
+  }
+
+  /**
+   * Stop gracefully: ask ffmpeg to finish (SIGINT), keep forwarding the audio it
+   * flushes until stdout ends (bounded), then make sure it is gone.
+   */
+  async drainAndStop(timeoutMs = DEFAULT_DRAIN_MS): Promise<void> {
+    if (this.stopped) return;
+    this.stopping = true;
+    if (!this.exited) {
+      const finished = new Promise<void>((resolve) => this.exitWaiters.push(resolve));
+      try { this.child.kill("SIGINT"); } catch { /* ignore */ }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        finished,
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    this.stop();
   }
 }
 
 /** Streaming speaker player accepting raw PCM writes. */
 export class AudioPlayer {
   private stopped = false;
+  private ending = false;
+  private exited = false;
   private readonly donePromise: Promise<void>;
   private readonly child: ChildLike;
 
-  private constructor(child: ChildLike, _onError?: (message: string) => void) {
+  private constructor(child: ChildLike, onError?: (message: string) => void) {
     this.child = child;
-    void _onError;
     this.donePromise = new Promise<void>((resolve) => {
       let resolved = false;
       const finish = () => { if (!resolved) { resolved = true; resolve(); } };
-      child.on("exit", finish);
-      child.on("error", finish);
+      child.on("exit", (code: unknown, signal: unknown) => {
+        this.exited = true;
+        if (!this.stopped && !(this.ending && code === 0)) {
+          onError?.(`Speaker playback stopped unexpectedly (${exitDescription(code, signal)}).`);
+        }
+        finish();
+      });
+      child.on("error", (error: unknown) => {
+        if (!this.stopped) onError?.(`Speaker error: ${error instanceof Error ? error.message : String(error)}`);
+        finish();
+      });
       const stdin = child.stdin;
       if (stdin && typeof stdin.on === "function") {
+        // EPIPE etc.: ffmpeg died; the exit handler reports it.
         stdin.on("error", () => finish());
       }
     });
@@ -166,37 +271,30 @@ export class AudioPlayer {
     for (const backend of backendsFor(options)) {
       const child = spawner(command, playerArgs(backend, options));
       const startup = await survivesStartup(child, grace);
-      if (startup.alive) {
-        const player = new AudioPlayer(child, options.onError);
-        const stdin = child.stdin;
-        if (stdin && typeof stdin.on === "function") {
-          stdin.on("error", () => { /* handled via donePromise */ });
-        }
-        return player;
-      }
-      lastFailure = startup.stderr.trim().split("\n").slice(-2).join(" ").slice(0, 200);
+      if (startup.alive) return new AudioPlayer(child, options.onError);
+      lastFailure = describeFailure(startup, command);
       try { child.kill(); } catch { /* ignore */ }
+      if (lastFailure.startsWith("ENOENT:")) break;
     }
 
-    throw new Error(
-      `No working audio output backend found (tried pulse, alsa).${lastFailure ? ` Last error: ${lastFailure}` : ""}`,
-    );
+    throw startupError("output", lastFailure);
   }
 
   write(pcm: Buffer): void {
-    if (this.stopped || pcm.length === 0) return;
+    if (this.stopped || this.ending || pcm.length === 0) return;
     const stdin = this.child.stdin;
     if (!stdin) return;
     try {
       stdin.write(pcm);
     } catch {
-      // stdin died; close handler settles donePromise.
+      // stdin died; the exit/error handlers settle donePromise.
     }
   }
 
   /** Signal end of audio so the player drains and exits. */
   endInput(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.ending) return;
+    this.ending = true;
     try { this.child.stdin?.end(); } catch { /* ignore */ }
   }
 
@@ -206,7 +304,8 @@ export class AudioPlayer {
   }
 
   stop(): void {
+    if (this.stopped) return;
     this.stopped = true;
-    try { this.child.kill(); } catch { /* ignore */ }
+    terminate(this.child, () => this.exited);
   }
 }

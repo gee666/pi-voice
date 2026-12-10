@@ -1,5 +1,5 @@
 /**
- * Realtime voice session over the OpenAI realtime WebSocket API (v1 protocol,
+ * Realtime voice session over the OpenAI realtime WebSocket API (GA protocol,
  * verified working with both `openai` and `openai-codex` subscription tokens).
  *
  * Audio format: 16-bit PCM, mono, 24 kHz, base64 on the wire.
@@ -18,8 +18,6 @@ export interface RealtimeHandlers {
   /** itemId identifies the committed audio item the text belongs to. */
   onUserTranscriptDelta?(text: string, itemId?: string): void;
   onUserTranscriptDone?(text: string, itemId?: string): void;
-  onAssistantTranscriptDelta?(text: string): void;
-  onAssistantTranscriptDone?(text: string): void;
   onAudioChunk?(pcm: Buffer): void;
   onSpeechStarted?(): void;
   onSpeechStopped?(): void;
@@ -29,8 +27,11 @@ export interface RealtimeHandlers {
   onUserTranscriptFailed?(message: string, itemId?: string): void;
   /** A manual commit was rejected because the buffer was (nearly) empty. */
   onEmptyCommit?(): void;
-  onResponseDone?(): void;
+  /** A response finished; status is "completed", "cancelled", "failed", or "incomplete". */
+  onResponseDone?(status: string, errorMessage?: string): void;
+  /** A server error event, or a socket error after the connection opened. */
   onError?(message: string): void;
+  /** The connection closed without close() being called. */
   onClosed?(code: number, reason: string): void;
 }
 
@@ -41,55 +42,21 @@ export interface RealtimeConnectOptions {
   voice: string;
   instructions: string;
   outputModalities?: Array<"audio" | "text">;
-  /** Let server VAD start a model response after each user turn. Default true. */
-  autoRespond?: boolean;
   transcriptionModel?: string;
   sampleRate?: number;
+  /** Extra provider headers (pi auth headers); they may override Authorization. */
   headers?: Record<string, string>;
   connectTimeoutMs?: number;
   handlers?: RealtimeHandlers;
   wsFactory?: RealtimeSocketFactory;
 }
 
-type WsLike = {
-  send(data: string): void;
-  close(): void;
-  addEventListener(type: string, listener: (event: never) => void): void;
-};
-
-/** Default socket factory: prefer the `ws` package, fall back to Node's native WebSocket. */
+/** Default socket factory: the `ws` package (a hard dependency). */
 export async function createRealtimeSocket(url: string, options: { headers: Record<string, string> }): Promise<RealtimeSocket> {
-  const headers = options?.headers ?? {};
-  try {
-    const mod = await import("ws");
-    const WS = ((mod as { default?: unknown }).default ?? mod) as new (
-      url: string,
-      options: { headers: Record<string, string> },
-    ) => RealtimeSocket;
-    return new WS(url, { headers });
-  } catch {
-    // Native WebSocket (Node >= 22): adapt event listeners to the .on() surface.
-    const ws = new WebSocket(url, { headers } as { headers?: Record<string, string> }) as unknown as WsLike;
-    return {
-      send: (data) => ws.send(data),
-      close: () => ws.close(),
-      on: (event, callback) => {
-        const cb = callback as (args: never) => void;
-        if (event === "message") {
-          ws.addEventListener("message", ((ev: { data: unknown }) => {
-            const data = typeof ev.data === "string" ? ev.data : Buffer.from(ev.data as ArrayBuffer).toString("utf8");
-            cb(data as never);
-          }) as never);
-        } else if (event === "open") {
-          ws.addEventListener("open", (() => cb(undefined)) as never);
-        } else if (event === "error") {
-          ws.addEventListener("error", (() => cb(new Error("WebSocket error") as never)) as never);
-        } else if (event === "close") {
-          ws.addEventListener("close", ((ev: { code: number; reason?: string }) => cb([ev.code, ev.reason ?? ""] as never)) as never);
-        }
-      },
-    };
-  }
+  // @ts-ignore -- ws ships no type declarations and @types/ws is not a dependency.
+  const mod = (await import("ws")) as { default?: unknown; WebSocket?: unknown };
+  const WS = (mod.default ?? mod.WebSocket) as new (url: string, options: { headers: Record<string, string> }) => RealtimeSocket;
+  return new WS(url, { headers: options?.headers ?? {} });
 }
 
 function withModelQuery(url: string, model: string): string {
@@ -102,10 +69,16 @@ function withModelQuery(url: string, model: string): string {
   }
 }
 
+function closeQuietly(socket: RealtimeSocket): void {
+  // ws emits "error" when closing a socket that is still connecting; make sure
+  // a listener exists so that error is not thrown as an uncaught exception.
+  try { socket.on("error", () => {}); } catch { /* ignore */ }
+  try { socket.close(); } catch { /* ignore */ }
+}
+
 /** A connected realtime voice session. */
 export class RealtimeVoiceSession {
-  closed = false;
-  private lastError: string | undefined;
+  private closed = false;
   private readonly socket: RealtimeSocket;
   private readonly handlers: RealtimeHandlers;
 
@@ -119,6 +92,12 @@ export class RealtimeVoiceSession {
     if (this.closed) return;
     this.closed = true;
     this.handlers.onClosed?.(code, reason);
+  }
+
+  /** Called by the connect wiring for socket errors after a successful open. */
+  markSocketError(message: string): void {
+    if (this.closed) return;
+    this.handlers.onError?.(`Voice connection error: ${message}`);
   }
 
   /** Connect, authenticate, and configure the session. Rejects on handshake failure or timeout. */
@@ -141,7 +120,7 @@ export class RealtimeVoiceSession {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        try { socket?.close(); } catch { /* ignore */ }
+        if (socket) closeQuietly(socket);
         reject(error);
       };
 
@@ -151,6 +130,11 @@ export class RealtimeVoiceSession {
       );
 
       const attach = (s: RealtimeSocket) => {
+        if (settled) {
+          // The factory resolved after a timeout or failure: never leave it open.
+          closeQuietly(s);
+          return;
+        }
         socket = s;
         s.on("open", () => {
           if (settled) return;
@@ -167,7 +151,7 @@ export class RealtimeVoiceSession {
           response.on("data", (chunk: unknown) => { body += String(chunk); });
           response.on("end", () => {
             const snippet = body.trim().slice(0, 200);
-            fail(new Error(`Voice provider rejected the connection (HTTP ${response.statusCode ?? "?"})${snippet ? `: ${snippet}` : ""}. Check the provider token in pi-voice.json.`));
+            fail(new Error(`Voice provider rejected the connection (HTTP ${response.statusCode ?? "?"})${snippet ? `: ${snippet}` : ""}. Check the provider token and "provider" in pi-voice.json.`));
           });
           // Safety net: if the response body never ends, fail with the status alone.
           setTimeout(() => {
@@ -175,7 +159,9 @@ export class RealtimeVoiceSession {
           }, 3000).unref?.();
         });
         s.on("error", (error: unknown) => {
-          fail(new Error(`Voice connection error: ${error instanceof Error ? error.message : String(error)}`));
+          const message = error instanceof Error ? error.message : String(error);
+          if (opened) session?.markSocketError(message);
+          else fail(new Error(`Voice connection error: ${message}`));
         });
         s.on("close", (code: unknown, reason: unknown) => {
           if (!opened) {
@@ -212,7 +198,9 @@ export class RealtimeVoiceSession {
         input: {
           format: { type: "audio/pcm", rate: options.sampleRate ?? 24000 },
           transcription: { model: options.transcriptionModel ?? "gpt-4o-transcribe" },
-          turn_detection: { type: "server_vad", create_response: options.autoRespond ?? true },
+          // Responses are only ever requested explicitly (read-aloud); dictation
+          // must never trigger model replies.
+          turn_detection: { type: "server_vad", create_response: false },
         },
         output: { voice: options.voice || "marin" },
       },
@@ -256,10 +244,6 @@ export class RealtimeVoiceSession {
     this.send({ type: "response.create" });
   }
 
-  getLastError(): string | undefined {
-    return this.lastError;
-  }
-
   isOpen(): boolean {
     return !this.closed;
   }
@@ -267,7 +251,7 @@ export class RealtimeVoiceSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    try { this.socket.close(); } catch { /* ignore */ }
+    closeQuietly(this.socket);
   }
 
   /** Parse and dispatch one inbound WS message. */
@@ -289,12 +273,6 @@ export class RealtimeVoiceSession {
       case "conversation.item.input_audio_transcription.completed":
         if (typeof message.transcript === "string") h.onUserTranscriptDone?.(message.transcript, itemId);
         break;
-      case "response.output_audio_transcript.delta":
-        if (typeof message.delta === "string") h.onAssistantTranscriptDelta?.(message.delta);
-        break;
-      case "response.output_audio_transcript.done":
-        if (typeof message.transcript === "string") h.onAssistantTranscriptDone?.(message.transcript);
-        break;
       case "response.output_audio.delta": {
         const audio = typeof message.delta === "string" ? message.delta : "";
         if (audio) h.onAudioChunk?.(Buffer.from(audio, "base64"));
@@ -314,19 +292,19 @@ export class RealtimeVoiceSession {
         h.onUserTranscriptFailed?.(error?.message ?? "Transcription failed", itemId);
         break;
       }
-      case "response.done":
-        h.onResponseDone?.();
+      case "response.done": {
+        const response = message.response as { status?: string; status_details?: { error?: { message?: string } } } | undefined;
+        h.onResponseDone?.(response?.status ?? "completed", response?.status_details?.error?.message);
         break;
+      }
       case "error": {
-        const error = message.error as { message?: string } | undefined;
+        const error = message.error as { message?: string; code?: string } | undefined;
         const text = error?.message ?? (typeof message.message === "string" ? message.message : "Unknown voice error");
-        const code = (error as { code?: string } | undefined)?.code;
-        if (code === "input_audio_buffer_commit_empty" || /buffer too small/i.test(text)) {
+        if (error?.code === "input_audio_buffer_commit_empty" || /buffer too small/i.test(text)) {
           // Expected when a manual commit races server VAD or nothing was said.
           h.onEmptyCommit?.();
           break;
         }
-        this.lastError = text;
         h.onError?.(text);
         break;
       }

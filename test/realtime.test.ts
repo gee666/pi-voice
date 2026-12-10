@@ -25,7 +25,7 @@ class FakeSocket implements RealtimeSocket {
   close(): void {
     if (!this.closed) {
       this.closed = true;
-      this.emit("close", 1000, "" as never);
+      this.emit("close", 1000 as never, "" as never);
     }
   }
 
@@ -161,22 +161,20 @@ test("connect timeout rejects", async () => {
 test("close before open rejects", async () => {
   const socket = new FakeSocket();
   const connectPromise = connectWith(socket, {});
-  socket.emit("close", 1006, "" as never);
+  socket.emit("close", 1006 as never, "" as never);
   await assert.rejects(connectPromise, /closed before opening|error/i);
 });
 
-test("dispatches transcript, audio, speech, and error events", async () => {
+test("dispatches transcript, audio, speech, response, error, and close events", async () => {
   const events: string[] = [];
   const audioChunks: Buffer[] = [];
   const handlers: RealtimeHandlers = {
-    onUserTranscriptDelta: (t) => events.push(`user-delta:${t}`),
-    onUserTranscriptDone: (t) => events.push(`user-done:${t}`),
-    onAssistantTranscriptDelta: (t) => events.push(`asst-delta:${t}`),
-    onAssistantTranscriptDone: (t) => events.push(`asst-done:${t}`),
+    onUserTranscriptDelta: (t, id) => events.push(`user-delta:${t}:${id}`),
+    onUserTranscriptDone: (t, id) => events.push(`user-done:${t}:${id}`),
     onAudioChunk: (pcm) => audioChunks.push(pcm),
     onSpeechStarted: () => events.push("speech-started"),
     onSpeechStopped: () => events.push("speech-stopped"),
-    onResponseDone: () => events.push("response-done"),
+    onResponseDone: (status, error) => events.push(`response-done:${status}:${error ?? ""}`),
     onError: (m) => events.push(`error:${m}`),
     onClosed: (code) => events.push(`closed:${code}`),
   };
@@ -187,30 +185,89 @@ test("dispatches transcript, audio, speech, and error events", async () => {
   socket.sent.length = 0;
 
   const pcmBytes = Buffer.from([1, 2, 3, 4]);
-  socket.sendJson({ type: "conversation.item.input_audio_transcription.delta", delta: "hello" });
-  socket.sendJson({ type: "conversation.item.input_audio_transcription.completed", transcript: "hello there" });
-  socket.sendJson({ type: "response.output_audio_transcript.delta", delta: "Hi " });
-  socket.sendJson({ type: "response.output_audio_transcript.done", transcript: "Hi there" });
+  socket.sendJson({ type: "conversation.item.input_audio_transcription.delta", item_id: "i1", delta: "hello" });
+  socket.sendJson({ type: "conversation.item.input_audio_transcription.completed", item_id: "i1", transcript: "hello there" });
   socket.sendJson({ type: "response.output_audio.delta", delta: pcmBytes.toString("base64") });
   socket.sendJson({ type: "input_audio_buffer.speech_started" });
   socket.sendJson({ type: "input_audio_buffer.speech_stopped" });
-  socket.sendJson({ type: "response.done" });
+  socket.sendJson({ type: "response.done", response: { status: "completed" } });
+  socket.sendJson({ type: "response.done", response: { status: "failed", status_details: { error: { message: "quota" } } } });
   socket.sendJson({ type: "error", error: { message: "boom" } });
-  socket.emit("close", 1000, "" as never);
+  socket.emit("close", 1000 as never, "" as never);
 
   assert.deepEqual(events, [
-    "user-delta:hello",
-    "user-done:hello there",
-    "asst-delta:Hi ",
-    "asst-done:Hi there",
+    "user-delta:hello:i1",
+    "user-done:hello there:i1",
     "speech-started",
     "speech-stopped",
-    "response-done",
+    "response-done:completed:",
+    "response-done:failed:quota",
     "error:boom",
     "closed:1000",
   ]);
   assert.deepEqual(audioChunks, [pcmBytes]);
-  assert.equal(session.getLastError(), "boom");
+  assert.equal(session.isOpen(), false);
+});
+
+test("session.update never lets server VAD create responses", async () => {
+  const socket = new FakeSocket();
+  const connectPromise = connectWith(socket, {});
+  socket.openNow();
+  const session = await connectPromise;
+  const msg = JSON.parse(socket.sent[0]);
+  assert.equal(msg.session.audio.input.turn_detection.create_response, false);
+  session.close();
+});
+
+test("extra headers are sent with the bearer token", async () => {
+  let seen: Record<string, string> = {};
+  const socket = new FakeSocket();
+  const connectPromise = connectWith(socket, {}, {
+    headers: { "x-provider": "1" },
+    wsFactory: (_url: string, options: { headers: Record<string, string> }) => { seen = options.headers; return socket; },
+  });
+  socket.openNow();
+  const session = await connectPromise;
+  assert.deepEqual(seen, { Authorization: "Bearer tok", "x-provider": "1" });
+  session.close();
+});
+
+test("socket errors after open reach onError, then close reaches onClosed", async () => {
+  const events: string[] = [];
+  const socket = new FakeSocket();
+  const connectPromise = connectWith(socket, {
+    onError: (m) => events.push(`error:${m}`),
+    onClosed: (code, reason) => events.push(`closed:${code}:${reason}`),
+  });
+  socket.openNow();
+  await connectPromise;
+  socket.emit("error", new Error("ECONNRESET") as never);
+  socket.emit("close", 1006 as never, "gone" as never);
+  assert.deepEqual(events, ["error:Voice connection error: ECONNRESET", "closed:1006:gone"]);
+});
+
+test("close() by the client does not report onClosed", async () => {
+  const events: string[] = [];
+  const socket = new FakeSocket();
+  const connectPromise = connectWith(socket, { onClosed: () => events.push("closed") });
+  socket.openNow();
+  const session = await connectPromise;
+  session.close();
+  assert.deepEqual(events, []);
+  assert.equal(socket.closed, true);
+});
+
+test("a socket that arrives after the connect timeout is closed", async () => {
+  const socket = new FakeSocket();
+  let resolveSocket!: (s: FakeSocket) => void;
+  const connectPromise = connectWith(socket, {}, {
+    connectTimeoutMs: 10,
+    wsFactory: () => new Promise<FakeSocket>((resolve) => { resolveSocket = resolve; }),
+  });
+  await assert.rejects(connectPromise, /timed out/i);
+  resolveSocket(socket);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(socket.closed, true);
 });
 
 test("sayText sends item.create then response.create", async () => {
@@ -295,6 +352,5 @@ test("commitInput sends input_audio_buffer.commit; commit events dispatch; empty
   socket.sendJson({ type: "conversation.item.input_audio_transcription.failed", error: { message: "nope" } });
   socket.sendJson({ type: "error", error: { code: "input_audio_buffer_commit_empty", message: "Error committing input audio buffer: buffer too small." } });
   assert.deepEqual(events, ["committed", "failed:nope", "empty"]);
-  assert.equal(session.getLastError(), undefined);
   session.close();
 });

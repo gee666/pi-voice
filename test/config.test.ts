@@ -60,13 +60,27 @@ test("global agent file beats global .pi file", () => {
   assert.equal(result.config.provider, "global-agent");
 });
 
-test("invalid JSON produces warning and defaults", () => {
+test("invalid JSON produces a warning and defaults when nothing else exists", () => {
   const fs = fakeFs({ "/proj/pi-voice.json": "{not json" });
   const result = loadConfig("/proj", "/home/user", { ...fs, projectTrusted: true });
-  assert.equal(result.sourcePath, "/proj/pi-voice.json");
+  assert.equal(result.sourcePath, undefined);
   assert.deepEqual(result.config, DEFAULT_CONFIG);
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0], /not valid JSON/);
+});
+
+test("invalid JSON in a higher-priority file falls through to the next valid one", () => {
+  const fs = fakeFs({
+    "/proj/pi-voice.json": "{not json",
+    "/proj/.pi/pi-voice.json": "[1,2,3]",
+    "/home/user/.pi/agent/pi-voice.json": JSON.stringify({ provider: "global-agent" }),
+  });
+  const result = loadConfig("/proj", "/home/user", { ...fs, projectTrusted: true });
+  assert.equal(result.sourcePath, "/home/user/.pi/agent/pi-voice.json");
+  assert.equal(result.config.provider, "global-agent");
+  assert.equal(result.warnings.length, 2);
+  assert.match(result.warnings[0], /not valid JSON/);
+  assert.match(result.warnings[1], /must be a JSON object/);
 });
 
 test("non-object JSON produces warning and defaults", () => {
@@ -74,6 +88,14 @@ test("non-object JSON produces warning and defaults", () => {
   const result = loadConfig("/proj", "/home/user", { ...fs, projectTrusted: true });
   assert.deepEqual(result.config, DEFAULT_CONFIG);
   assert.match(result.warnings[0], /must be a JSON object/);
+});
+
+test("agentDir (getAgentDir / PI_CODING_AGENT_DIR) replaces ~/.pi/agent", () => {
+  const fs = fakeFs({ "/custom/agent/pi-voice.json": JSON.stringify({ provider: "moved" }) });
+  const result = loadConfig("/proj", "/home/user", { ...fs, agentDir: "/custom/agent" });
+  assert.equal(result.sourcePath, "/custom/agent/pi-voice.json");
+  assert.equal(result.config.provider, "moved");
+  assert.equal(configCandidatePaths("/proj", "/home/user", ".pi", "/custom/agent")[2], "/custom/agent/pi-voice.json");
 });
 
 test("max-wait accepts numbers and numeric strings, rejects bad values", () => {

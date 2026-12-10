@@ -3,14 +3,12 @@ import assert from "node:assert/strict";
 
 import { deriveRealtimeUrl, providerHasVoiceAuth, resolveVoiceAuth } from "../extensions/auth.ts";
 
-function fakeRegistry(auth: Record<string, { apiKey?: string; baseUrl?: string } | undefined>) {
+function fakeRegistry(auth: Record<string, { apiKey?: string; baseUrl?: string; headers?: Record<string, string | null> } | undefined>) {
   return {
     async getProviderAuth(provider: string) {
       const a = auth[provider];
       return a === undefined ? undefined : { auth: a, source: "test" };
     },
-    find: () => undefined,
-    complete: async () => ({}),
   };
 }
 
@@ -42,8 +40,6 @@ test("resolveVoiceAuth turns registry errors into messages", async () => {
     async getProviderAuth() {
       throw new Error("registry exploded");
     },
-    find: () => undefined,
-    complete: async () => ({}),
   };
   const result = await resolveVoiceAuth(registry, "openai-codex");
   assert.equal(result.ok, false);
@@ -99,7 +95,21 @@ test("deriveRealtimeUrl prefers the realtime-url override", () => {
   assert.equal(url, "wss://voice.example.com/live?model=voice-x");
 });
 
-test("deriveRealtimeUrl falls back when baseUrl is invalid", () => {
-  const url = deriveRealtimeUrl("custom", { baseUrl: "not a url" }, {}, "voice-x");
-  assert.equal(url, "wss://api.openai.com/v1/realtime?model=voice-x");
+test("deriveRealtimeUrl refuses (never falls back to OpenAI) when a custom baseUrl is invalid", () => {
+  assert.equal(deriveRealtimeUrl("custom", { baseUrl: "not a url" }, {}, "voice-x"), undefined);
+  assert.equal(deriveRealtimeUrl("custom", { baseUrl: "file:///etc/passwd" }, {}, "voice-x"), undefined);
+});
+
+test("deriveRealtimeUrl refuses a custom provider without baseUrl or realtime-url", () => {
+  assert.equal(deriveRealtimeUrl("custom", {}, {}, "voice-x"), undefined);
+  assert.equal(
+    deriveRealtimeUrl("custom", {}, { realtimeUrl: "wss://voice.example.com/v1/realtime" }, "voice-x"),
+    "wss://voice.example.com/v1/realtime?model=voice-x",
+  );
+});
+
+test("resolveVoiceAuth forwards headers and drops null (removed) ones", async () => {
+  const registry = fakeRegistry({ custom: { apiKey: "k", headers: { "x-a": "1", "x-b": null } } });
+  const result = await resolveVoiceAuth(registry, "custom");
+  assert.deepEqual(result.headers, { "x-a": "1" });
 });

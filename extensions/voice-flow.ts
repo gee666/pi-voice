@@ -1,23 +1,16 @@
 /**
- * Voice flow controller: orchestrates /voice:prompt, /voice:read, and /voice:talk.
+ * Voice flow controller: orchestrates /voice:prompt and /voice:read.
  *
  * All I/O (websocket, recorder, player, model calls, UI) is injected so the
  * logic is fully unit-testable.
  */
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { PiVoiceConfig } from "./config.ts";
 import { deriveRealtimeUrl, resolveVoiceAuth, type VoiceModelRegistry } from "./auth.ts";
-import type { RealtimeHandlers, RealtimeSocketFactory } from "./realtime.ts";
+import type { RealtimeHandlers } from "./realtime.ts";
 import type { AudioIoOptions } from "./audio.ts";
-import {
-  buildFormatInput,
-  buildSummarizeInput,
-  DICTATION_INSTRUCTIONS,
-  FORMAT_SYSTEM_PROMPT,
-  READ_ALOUD_INSTRUCTIONS,
-  SUMMARIZE_SYSTEM_PROMPT,
-  TALK_INSTRUCTIONS,
-  type TranscriptTurn,
-} from "./prompts.ts";
+import { buildFormatInput, DICTATION_INSTRUCTIONS, FORMAT_SYSTEM_PROMPT, READ_ALOUD_INSTRUCTIONS } from "./prompts.ts";
+import { messageText } from "./session-text.ts";
 
 /** Slice of the realtime session the controller needs. */
 export interface SessionLike {
@@ -30,7 +23,10 @@ export interface SessionLike {
 }
 
 export interface RecorderLike {
+  /** Stop immediately, dropping audio in flight. */
   stop(): void;
+  /** Stop gracefully, forwarding the audio ffmpeg still flushes (bounded). */
+  drainAndStop?(timeoutMs?: number): Promise<void>;
 }
 
 export interface PlayerLike {
@@ -54,39 +50,40 @@ export interface VoiceFlowDeps {
   connectSession(options: {
     url: string;
     token: string;
+    headers?: Record<string, string>;
     model: string;
     voice: string;
     instructions: string;
     outputModalities: Array<"audio" | "text">;
-    /** False for dictation: transcribe only, never start a model response. */
-    autoRespond?: boolean;
     transcriptionModel: string;
     handlers: RealtimeHandlers;
-    wsFactory?: RealtimeSocketFactory;
   }): Promise<SessionLike>;
   startRecorder(options: AudioIoOptions & { onChunk(pcm: Buffer): void; onError(message: string): void }): Promise<RecorderLike>;
   startPlayer(options: AudioIoOptions & { onError(message: string): void }): Promise<PlayerLike>;
-  /** Extract the text of an assistant message produced by registry.complete(). */
-  extractText(message: unknown): string;
   now?(): number;
 }
 
-export type VoiceMode = "prompt" | "read" | "talk";
+export type VoiceMode = "prompt" | "read";
+type VoicePhase = "starting" | "listening" | "flushing" | "formatting" | "reading";
 
 interface ActiveVoice {
   mode: VoiceMode;
+  phase: VoicePhase;
   session?: SessionLike;
   recorder?: RecorderLike;
   player?: PlayerLike;
   watchdog?: ReturnType<typeof setInterval>;
   lastActivityAt: number;
-  finished: boolean;
-  /** Set by the start* methods so Enter/Escape run the real finalizer. */
+  /** Server VAD reports speech in progress: never auto-stop mid-sentence. */
+  speaking?: boolean;
+  /** Set once the run was cancelled (Escape, /voice:stop while starting, shutdown, lost connection). */
+  cancelled: boolean;
+  /** Aborts the formatting model call. */
+  abort: AbortController;
+  /** Set when listening starts so Enter / auto-stop / /voice:stop run the real finalizer. */
   finalize?: () => Promise<void>;
-  /** Resolved when the session is stopped/cancelled so awaits can settle. */
+  /** Wakes up waits (read-aloud playback) when the run is stopped. */
   stopResolve?: () => void;
-  /** True while waiting for the final transcription after Enter/auto-stop. */
-  flushing?: boolean;
 }
 
 const WATCHDOG_INTERVAL_MS = 250;
@@ -95,6 +92,14 @@ const MIN_COMMIT_BYTES = 4800;
 /** Upper bound on waiting for the last transcription after stopping. */
 const FLUSH_TIMEOUT_MS = 10000;
 const FLUSH_POLL_MS = 50;
+/** Bound on draining the mic after Enter. */
+const MIC_DRAIN_MS = 500;
+/** Upper bound on waiting for the read-aloud response to be generated. */
+const READ_RESPONSE_TIMEOUT_MS = 120000;
+/** Extra time allowed for playback to drain beyond the audio's own length. */
+const READ_DRAIN_SLACK_MS = 10000;
+/** 24 kHz s16le mono. */
+const PCM_BYTES_PER_MS = 48;
 
 /**
  * Dictation transcript assembled per committed audio item, in speaking order.
@@ -128,6 +133,10 @@ export class DictationTranscript {
 
   done(itemId: string | undefined, text: string): void {
     this.item(itemId).final = text;
+    if (!itemId) this.anon += 1;
+  }
+
+  failed(itemId: string | undefined): void {
     if (!itemId) this.anon += 1;
   }
 
@@ -171,27 +180,31 @@ export class InputTracker {
   }
 
   /** Commit trailing audio and wait (bounded) for all pending transcriptions. */
-  async flush(session: SessionLike, timeoutMs = FLUSH_TIMEOUT_MS): Promise<void> {
+  async flush(session: SessionLike, isCancelled: () => boolean = () => false, timeoutMs = FLUSH_TIMEOUT_MS): Promise<void> {
     if (!session.commitInput || !session.isOpen()) return;
     if (this.bytesSinceCommit >= MIN_COMMIT_BYTES) {
       this.awaitingCommit = true;
       session.commitInput();
     }
     const deadline = Date.now() + timeoutMs;
-    while ((this.awaitingCommit || this.pending > 0) && session.isOpen() && Date.now() < deadline) {
+    while ((this.awaitingCommit || this.pending > 0) && session.isOpen() && !isCancelled() && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, FLUSH_POLL_MS));
     }
   }
 }
 
+type ReadOutcome = { kind: "done" } | { kind: "failed"; message: string } | { kind: "stopped" } | { kind: "timeout" };
+
 export class VoiceController {
   private active: ActiveVoice | null = null;
+  private disposed = false;
   private readonly deps: VoiceFlowDeps;
 
   constructor(deps: VoiceFlowDeps) {
     this.deps = deps;
   }
 
+  /** True from the moment a command starts until it has fully finished (including formatting). */
   get isActive(): boolean {
     return this.active !== null;
   }
@@ -205,13 +218,17 @@ export class VoiceController {
     return this.active?.mode ?? null;
   }
 
+  /** Whether Enter belongs to the controller right now (dictation only; read-aloud leaves Enter alone). */
+  get wantsEnter(): boolean {
+    return this.active?.mode === "prompt";
+  }
+
   // ---------------------------------------------------------------- public
 
-  /** /voice:prompt — listen, transcribe, format nicely, paste into the editor. */
+  /** /voice:prompt: listen, transcribe, format nicely, paste into the editor. */
   async startPrompt(): Promise<void> {
-    const state: ActiveVoice = { mode: "prompt", lastActivityAt: this.now(), finished: false };
-    this.active = state;
-
+    if (this.disposed || this.active) return;
+    const state = this.begin("prompt");
     const transcript = new DictationTranscript();
     const input = new InputTracker();
 
@@ -226,21 +243,30 @@ export class VoiceController {
           input.transcriptSettled();
           this.markActivity(state);
         },
-        onUserTranscriptFailed: (message) => {
+        onUserTranscriptFailed: (message, itemId) => {
+          transcript.failed(itemId);
           input.transcriptSettled();
-          this.deps.ui.notify(`Transcription of one segment failed (${message}); using its partial text.`, "warning");
+          this.notify(`Transcription of one segment failed (${message}); keeping whatever text it produced.`, "warning");
         },
         onInputCommitted: (itemId) => {
           transcript.committed(itemId);
           input.committed();
         },
         onEmptyCommit: () => input.emptyCommit(),
-        onSpeechStarted: () => this.markActivity(state),
-        onSpeechStopped: () => this.markActivity(state),
-        onError: (message) => this.deps.ui.notify(`Voice error: ${message}`, "error"),
-      }, false);
-      if (!session) return; // connect failed; warning already shown
-      state.session = session;
+        onSpeechStarted: () => {
+          state.speaking = true;
+          this.markActivity(state);
+        },
+        onSpeechStopped: () => {
+          state.speaking = false;
+          this.markActivity(state);
+        },
+        onError: (message) => {
+          if (!this.isCancelled(state)) this.notify(`Voice error: ${message}`, "error");
+        },
+        onClosed: (code, reason) => this.connectionLost(state, code, reason),
+      });
+      if (!session) return; // failed or cancelled; already cleaned up
 
       const recorder = await this.deps.startRecorder({
         device: this.deps.config.micDevice,
@@ -249,260 +275,181 @@ export class VoiceController {
           input.audioSent(pcm.length);
           session.sendAudio(pcm);
         },
-        onError: (message) => this.deps.ui.notify(message, "warning"),
+        onError: (message) => {
+          if (!this.isCancelled(state)) this.notify(message, "warning");
+        },
       }).catch((error: unknown) => {
-        this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        if (!this.isCancelled(state)) this.notify(errorText(error), "error");
         return null;
       });
-      if (!recorder) {
-        await this.teardown(state);
+      if (recorder) state.recorder = recorder;
+      if (this.isCancelled(state)) {
+        this.release(state);
         return;
       }
-      state.recorder = recorder;
+      if (!recorder) {
+        this.end(state);
+        return;
+      }
 
-      this.showListeningWidget(state, "🎙️ Listening — speak now");
-      const finalize = () => this.finalizePrompt(state, input, () => ({ transcript: transcript.text() }));
-      state.finalize = finalize;
-      this.startWatchdog(state, finalize);
+      state.phase = "listening";
+      this.showListeningWidget();
+      state.finalize = () => this.finalizePrompt(state, input, transcript);
+      this.startWatchdog(state);
     } catch (error) {
-      this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
-      await this.teardown(state);
+      if (!this.isCancelled(state)) this.notify(errorText(error), "error");
+      this.end(state);
     }
   }
 
-  /** /voice:read — read the given text aloud through the voice model. */
+  /** /voice:read: read the given text aloud through the voice model. */
   async startRead(text: string): Promise<void> {
+    if (this.disposed || this.active) return;
     const trimmed = text.trim();
     if (!trimmed) {
-      this.deps.ui.notify("No assistant message to read yet.", "info");
+      this.notify("No assistant message to read yet.", "info");
       return;
     }
-    const state: ActiveVoice = { mode: "read", lastActivityAt: this.now(), finished: false };
-    this.active = state;
+    const state = this.begin("read");
 
     let resolveStopped: () => void = () => {};
-    const stoppedPromise = new Promise<"stopped">((resolve) => { resolveStopped = () => resolve("stopped"); });
+    const stopped = new Promise<ReadOutcome>((resolve) => { resolveStopped = () => resolve({ kind: "stopped" }); });
     state.stopResolve = resolveStopped;
+    let settleResponse: (outcome: ReadOutcome) => void = () => {};
+    const response = new Promise<ReadOutcome>((resolve) => { settleResponse = resolve; });
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const timeout = (ms: number) => new Promise<ReadOutcome>((resolve) => {
+      const timer = setTimeout(() => resolve({ kind: "timeout" }), ms);
+      timer.unref?.();
+      timers.push(timer);
+    });
 
     try {
       const player = await this.deps.startPlayer({
         device: this.deps.config.speakerDevice,
         backend: this.backendOption(),
-        onError: (message) => this.deps.ui.notify(message, "warning"),
+        onError: (message) => {
+          if (!this.isCancelled(state)) this.notify(message, "warning");
+        },
       }).catch((error: unknown) => {
-        this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        if (!this.isCancelled(state)) this.notify(errorText(error), "error");
         return null;
       });
+      if (player) state.player = player;
+      if (this.isCancelled(state)) {
+        this.release(state);
+        return;
+      }
       if (!player) {
-        await this.teardown(state);
+        this.end(state);
         return;
       }
-      state.player = player;
 
-      let responseDone = false;
-      let resolveResponseDone: () => void = () => {};
-      const responseDonePromise = new Promise<void>((resolve) => { resolveResponseDone = resolve; });
-
+      let bytesPlayed = 0;
       const session = await this.connectForMode(state, READ_ALOUD_INSTRUCTIONS, ["audio"], {
-        onAudioChunk: (pcm) => player.write(pcm),
-        onResponseDone: () => {
-          responseDone = true;
-          player.endInput();
-          resolveResponseDone();
+        onAudioChunk: (pcm) => {
+          bytesPlayed += pcm.length;
+          player.write(pcm);
         },
-        onError: (message) => this.deps.ui.notify(`Voice error: ${message}`, "error"),
+        onResponseDone: (status, errorMessage) => {
+          if (status === "completed") {
+            player.endInput();
+            settleResponse({ kind: "done" });
+          } else {
+            settleResponse({ kind: "failed", message: errorMessage ?? `the response was ${status}` });
+          }
+        },
+        onError: (message) => settleResponse({ kind: "failed", message }),
+        onClosed: (code, reason) => settleResponse({ kind: "failed", message: `the voice connection closed (${describeClose(code, reason)})` }),
       });
-      if (!session) {
-        player.stop();
-        return;
-      }
-      state.session = session;
+      if (!session) return; // failed or cancelled; already cleaned up
 
-      this.deps.ui.setWidget(["🔊 Reading aloud — press Escape to stop"]);
-      this.deps.ui.setStatus("voice: reading");
-
+      state.phase = "reading";
+      this.setWidget(["🔊 Reading aloud — press Escape (or /voice:stop) to stop"]);
+      this.setStatus("voice: reading");
       session.sayText(trimmed);
 
-      // Wait for the model to finish, then drain playback (bounded). Any stop
-      // (Enter/Escape/shutdown) settles the race through stoppedPromise.
-      const timeoutHandle = setTimeout(() => {}, 0); // keep timer style consistent
-      clearTimeout(timeoutHandle);
-      const doneRace = await Promise.race([
-        responseDonePromise.then(() => player.done()),
-        stoppedPromise,
-        new Promise<"timeout">((resolve) => {
-          const t = setTimeout(() => resolve("timeout"), 120000);
-          t.unref?.();
-        }),
-      ]);
-      if (doneRace === "timeout") {
-        this.deps.ui.notify("Reading took too long; stopped playback.", "warning");
-      } else if (!responseDone && !state.finished) {
-        // Session closed early without response.done (error or disconnect).
+      let outcome = await Promise.race([response, stopped, timeout(READ_RESPONSE_TIMEOUT_MS)]);
+      if (outcome.kind === "done") {
+        // Generation is faster than playback: allow the audio's own length to drain.
+        const drainMs = Math.ceil(bytesPlayed / PCM_BYTES_PER_MS) + READ_DRAIN_SLACK_MS;
+        outcome = await Promise.race([
+          player.done().then((): ReadOutcome => ({ kind: "done" })),
+          stopped,
+          timeout(drainMs),
+        ]);
       }
-      if (!state.finished) {
-        state.finished = true;
-        this.clearUi(state);
-        await this.teardown(state);
+      if (outcome.kind === "stopped" || this.isCancelled(state)) {
+        this.release(state);
+        return;
       }
+      this.end(state);
+      if (outcome.kind === "failed") this.notify(`Reading failed: ${outcome.message}`, "warning");
+      else if (outcome.kind === "timeout") this.notify("Reading took too long; stopped playback.", "warning");
     } catch (error) {
-      this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
-      await this.teardown(state);
+      if (!this.isCancelled(state)) this.notify(errorText(error), "error");
+      this.end(state);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
     }
   }
 
-  /** /voice:talk — live duplex conversation; summarize on stop and paste. */
-  async startTalk(): Promise<void> {
-    const state: ActiveVoice = { mode: "talk", lastActivityAt: this.now(), finished: false };
-    this.active = state;
-
-    const turns: TranscriptTurn[] = [];
-    let currentAssistant = "";
-    const input = new InputTracker();
-    // User turns get their slot when the audio is committed (before the
-    // assistant replies), so late transcriptions keep conversation order.
-    const userTurns = new Map<string, { turn: TranscriptTurn; partial: string; final: boolean }>();
-    let anonUser = 0;
-    const userTurn = (itemId: string | undefined) => {
-      const id = itemId ?? `anon-${anonUser}`;
-      let entry = userTurns.get(id);
-      if (!entry) {
-        entry = { turn: { role: "user", text: "" }, partial: "", final: false };
-        userTurns.set(id, entry);
-        turns.push(entry.turn);
-      }
-      return entry;
-    };
-
-    const flushUser = () => {
-      // Segments that never completed keep their partial transcription.
-      for (const entry of userTurns.values()) {
-        if (!entry.final || !entry.turn.text.trim()) entry.turn.text = entry.partial.trim();
-      }
-      for (let i = turns.length - 1; i >= 0; i -= 1) {
-        if (!turns[i].text.trim()) turns.splice(i, 1);
-      }
-    };
-    const flushAssistant = () => {
-      const text = currentAssistant.trim();
-      currentAssistant = "";
-      if (text) turns.push({ role: "assistant", text });
-    };
-
-    try {
-      const player = await this.deps.startPlayer({
-        device: this.deps.config.speakerDevice,
-        backend: this.backendOption(),
-        onError: (message) => this.deps.ui.notify(message, "warning"),
-      }).catch((error: unknown) => {
-        this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
-        return null;
-      });
-      if (!player) {
-        await this.teardown(state);
-        return;
-      }
-      state.player = player;
-
-      const session = await this.connectForMode(state, TALK_INSTRUCTIONS, ["audio"], {
-        onUserTranscriptDelta: (text, itemId) => {
-          userTurn(itemId).partial += text;
-          this.markActivity(state);
-        },
-        onUserTranscriptDone: (text, itemId) => {
-          const entry = userTurn(itemId);
-          entry.turn.text = text.trim();
-          entry.final = true;
-          if (!itemId) anonUser += 1;
-          input.transcriptSettled();
-          this.markActivity(state);
-        },
-        onUserTranscriptFailed: () => input.transcriptSettled(),
-        onInputCommitted: (itemId) => {
-          if (itemId) userTurn(itemId);
-          input.committed();
-        },
-        onEmptyCommit: () => input.emptyCommit(),
-        onAssistantTranscriptDelta: (text) => {
-          if (state.finished) return; // reply to the final commit is never played
-          currentAssistant += text;
-          this.markActivity(state);
-        },
-        onAssistantTranscriptDone: (text) => {
-          if (state.finished) return;
-          if (text.trim()) {
-            currentAssistant = "";
-            turns.push({ role: "assistant", text: text.trim() });
-          }
-          this.markActivity(state);
-        },
-        onAudioChunk: (pcm) => player.write(pcm),
-        onSpeechStarted: () => this.markActivity(state),
-        onSpeechStopped: () => this.markActivity(state),
-        onError: (message) => this.deps.ui.notify(`Voice error: ${message}`, "error"),
-      });
-      if (!session) {
-        player.stop();
-        return;
-      }
-      state.session = session;
-
-      const recorder = await this.deps.startRecorder({
-        device: this.deps.config.micDevice,
-        backend: this.backendOption(),
-        onChunk: (pcm) => {
-          input.audioSent(pcm.length);
-          session.sendAudio(pcm);
-        },
-        onError: (message) => this.deps.ui.notify(message, "warning"),
-      }).catch((error: unknown) => {
-        this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
-        return null;
-      });
-      if (!recorder) {
-        player.stop();
-        await this.teardown(state);
-        return;
-      }
-      state.recorder = recorder;
-
-      this.showListeningWidget(state, "💬 Voice conversation — talk away");
-      const finalize = () => this.finalizeTalk(state, input, { turns, flushUser, flushAssistant });
-      state.finalize = finalize;
-      this.startWatchdog(state, finalize);
-    } catch (error) {
-      this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
-      await this.teardown(state);
-    }
-  }
-
-  /** Enter pressed: stop listening and run formatting/summarization. */
+  /** Enter pressed: stop listening and run formatting (dictation only). */
   handleEnter(): void {
     const state = this.active;
-    if (!state || state.finished) return;
-    if (state.finalize) void state.finalize();
-    else this.cancel("Voice stopped.");
+    if (!state || state.mode !== "prompt") return;
+    if (state.phase === "listening") this.runFinalize(state);
+    // Enter while starting/transcribing/formatting is swallowed on purpose.
   }
 
-  /** Escape pressed: cancel without formatting (also while transcribing). */
+  /** Escape pressed: cancel without pasting (also while transcribing or formatting). */
   handleEscape(): void {
     const state = this.active;
-    if (!state || (state.finished && !state.flushing)) return;
-    this.cancel(state.mode === "read" ? "Reading stopped." : "Voice cancelled.");
+    if (!state) return;
+    this.cancel(state, cancelMessage(state));
   }
 
-  /** Silent cleanup for session shutdown. */
+  /**
+   * /voice:stop: finish dictation like Enter, stop read-aloud like Escape.
+   * Returns false when nothing was active.
+   */
+  stop(): boolean {
+    const state = this.active;
+    if (!state) return false;
+    if (state.mode === "prompt" && state.phase === "listening") this.runFinalize(state);
+    else if (state.mode === "prompt" && (state.phase === "flushing" || state.phase === "formatting")) {
+      // Already finishing; let it complete.
+    } else this.cancel(state, cancelMessage(state));
+    return true;
+  }
+
+  /** Silent cleanup for session shutdown. Later start* calls are ignored. */
   dispose(): void {
+    this.disposed = true;
     const state = this.active;
     if (!state) return;
-    state.finished = true;
-    void this.teardown(state);
-    this.active = null;
-    this.clearUi(state);
-    state.stopResolve?.();
+    state.cancelled = true;
+    state.abort.abort();
+    this.end(state);
   }
 
   // -------------------------------------------------------------- internals
+
+  private begin(mode: VoiceMode): ActiveVoice {
+    const state: ActiveVoice = {
+      mode,
+      phase: "starting",
+      lastActivityAt: this.now(),
+      cancelled: false,
+      abort: new AbortController(),
+    };
+    this.active = state;
+    return state;
+  }
+
+  private isCancelled(state: ActiveVoice): boolean {
+    return state.cancelled || this.active !== state;
+  }
 
   private now(): number {
     return this.deps.now?.() ?? Date.now();
@@ -513,187 +460,250 @@ export class VoiceController {
     return configured === "pulse" || configured === "alsa" ? configured : "auto";
   }
 
+  // UI calls never throw into the flow (pi may have torn the UI down).
+  private notify(message: string, level: "info" | "warning" | "error"): void {
+    try { this.deps.ui.notify(message, level); } catch { /* ignore */ }
+  }
+
+  private setWidget(lines: string[] | undefined): void {
+    try { this.deps.ui.setWidget(lines); } catch { /* ignore */ }
+  }
+
+  private setStatus(text: string | undefined): void {
+    try { this.deps.ui.setStatus(text); } catch { /* ignore */ }
+  }
+
+  private paste(text: string): void {
+    try { this.deps.ui.paste(text); } catch { /* ignore */ }
+  }
+
+  private runFinalize(state: ActiveVoice): void {
+    const finalize = state.finalize;
+    if (!finalize) return;
+    finalize().catch((error: unknown) => {
+      if (!this.isCancelled(state)) this.notify(`Voice failed: ${errorText(error)}`, "error");
+      this.end(state);
+    });
+  }
+
   private async connectForMode(
     state: ActiveVoice,
     instructions: string,
     outputModalities: Array<"audio" | "text">,
     handlers: RealtimeHandlers,
-    autoRespond = true,
   ): Promise<SessionLike | null> {
     const config = this.deps.config;
     const auth = await resolveVoiceAuth(this.deps.registry, config.provider);
-    if (!auth.ok) {
-      this.deps.ui.notify(auth.error ?? "Voice provider not found.", "warning");
-      await this.teardown(state);
+    if (this.isCancelled(state)) {
+      this.release(state);
       return null;
     }
-    const url = deriveRealtimeUrl(config.provider, { baseUrl: undefined }, config, config.voiceModel);
+    if (!auth.ok) {
+      this.notify(auth.error ?? "Voice provider not found.", "warning");
+      this.end(state);
+      return null;
+    }
+    const url = deriveRealtimeUrl(config.provider, { baseUrl: auth.baseUrl }, config, config.voiceModel);
+    if (!url) {
+      this.notify(
+        `No realtime voice endpoint for provider "${config.provider}": it is not openai/openai-codex and has no usable base URL. Set "realtime-url" in pi-voice.json.`,
+        "warning",
+      );
+      this.end(state);
+      return null;
+    }
+    let session: SessionLike;
     try {
-      return await this.deps.connectSession({
+      session = await this.deps.connectSession({
         url,
         token: auth.token as string,
+        headers: auth.headers,
         model: config.voiceModel,
         voice: config.voice,
         instructions,
         outputModalities,
-        autoRespond,
         transcriptionModel: config.transcriptionModel,
         handlers,
       });
     } catch (error) {
-      this.deps.ui.notify(error instanceof Error ? error.message : String(error), "error");
-      await this.teardown(state);
+      if (this.isCancelled(state)) this.release(state);
+      else {
+        this.notify(errorText(error), "error");
+        this.end(state);
+      }
       return null;
     }
+    state.session = session;
+    if (this.isCancelled(state)) {
+      this.release(state);
+      return null;
+    }
+    return session;
   }
 
-  private showListeningWidget(state: ActiveVoice, headline: string): void {
+  /** The realtime connection closed on its own during dictation. */
+  private connectionLost(state: ActiveVoice, code: number, reason: string): void {
+    if (this.isCancelled(state)) return;
+    const what = `Voice connection closed (${describeClose(code, reason)})`;
+    if (state.phase === "listening") {
+      this.notify(`${what}. Using what was captured so far.`, "warning");
+      this.runFinalize(state);
+    } else if (state.phase === "starting") {
+      this.cancel(state, `${what} while starting.`, "warning");
+    }
+    // flushing: the flush loop ends on its own; formatting: the session is no longer needed.
+  }
+
+  private showListeningWidget(): void {
     const maxWait = this.deps.config.maxWaitSeconds;
-    this.deps.ui.setWidget([
-      headline,
-      `Press Enter to stop · auto-stops after ${formatSeconds(maxWait)} of silence`,
+    this.setWidget([
+      "🎙️ Listening — speak now",
+      `Press Enter (or /voice:stop) to finish · Escape cancels · auto-stops after ${formatSeconds(maxWait)} of silence`,
     ]);
-    this.deps.ui.setStatus(`voice: ${state.mode === "talk" ? "talking" : "listening"}`);
+    this.setStatus("voice: listening");
   }
 
   private markActivity(state: ActiveVoice): void {
     if (this.active === state) state.lastActivityAt = this.now();
   }
 
-  private startWatchdog(state: ActiveVoice, onTimeout: () => void): void {
+  private startWatchdog(state: ActiveVoice): void {
     const maxWaitMs = this.deps.config.maxWaitSeconds * 1000;
     state.watchdog = setInterval(() => {
-      if (this.active !== state || state.finished) return;
-      if (this.now() - state.lastActivityAt >= maxWaitMs) {
-        onTimeout();
+      if (this.isCancelled(state) || state.phase !== "listening") return;
+      if (state.speaking) {
+        state.lastActivityAt = this.now();
+        return;
       }
+      if (this.now() - state.lastActivityAt >= maxWaitMs) this.runFinalize(state);
     }, WATCHDOG_INTERVAL_MS);
   }
 
-  /**
-   * Stop the mic, commit trailing audio, and wait for its transcription.
-   * Returns false when the user cancelled (Escape) while waiting.
-   */
-  private async stopAndFlush(state: ActiveVoice, input: InputTracker): Promise<boolean> {
-    try { state.recorder?.stop(); } catch { /* ignore */ }
+  private async finalizePrompt(state: ActiveVoice, input: InputTracker, transcript: DictationTranscript): Promise<void> {
+    if (state.phase !== "listening" || this.isCancelled(state)) return;
+    state.phase = "flushing";
     if (state.watchdog) clearInterval(state.watchdog);
-    if (state.session) {
-      state.flushing = true;
-      this.deps.ui.setWidget(["✍️ Transcribing… (Escape to cancel)"]);
-      this.deps.ui.setStatus("voice: transcribing");
-      await input.flush(state.session);
-      state.flushing = false;
-    }
-    return this.active === state;
-  }
+    this.setWidget(["✍️ Transcribing… (Escape to cancel)"]);
+    this.setStatus("voice: transcribing");
 
-  private async finalizePrompt(
-    state: ActiveVoice,
-    input: InputTracker,
-    getTranscript: () => { transcript: string },
-  ): Promise<void> {
-    if (state.finished) return;
-    state.finished = true;
-    if (!(await this.stopAndFlush(state, input))) return;
-    this.clearUi(state);
-    await this.teardown(state);
+    // Stop the mic gracefully so the last word still reaches the session.
+    const recorder = state.recorder;
+    if (recorder?.drainAndStop) await recorder.drainAndStop(MIC_DRAIN_MS);
+    else recorder?.stop();
+    if (this.isCancelled(state)) return;
 
-    const { transcript } = getTranscript();
-    if (!transcript.trim()) {
-      this.deps.ui.notify("I didn't catch anything. Try /voice:prompt again and speak a bit louder.", "info");
+    if (state.session) await input.flush(state.session, () => this.isCancelled(state));
+    if (this.isCancelled(state)) return;
+    try { state.session?.close(); } catch { /* ignore */ }
+
+    const text = transcript.text();
+    if (!text.trim()) {
+      this.end(state);
+      this.notify("I didn't catch anything. Try /voice:prompt again and speak a bit louder.", "info");
       return;
     }
 
-    const cleaned = await this.runModel(FORMAT_SYSTEM_PROMPT, buildFormatInput(transcript), transcript);
-    this.deps.ui.paste(cleaned);
+    state.phase = "formatting";
+    this.setWidget(["✨ Formatting… (Escape to cancel)"]);
+    this.setStatus("voice: formatting");
+    const cleaned = await this.runModel(state, FORMAT_SYSTEM_PROMPT, buildFormatInput(text), text);
+    if (cleaned === undefined || this.isCancelled(state)) return;
+    this.end(state);
+    this.paste(cleaned);
   }
 
-  private async finalizeTalk(
-    state: ActiveVoice,
-    input: InputTracker,
-    context: { turns: TranscriptTurn[]; flushUser: () => void; flushAssistant: () => void },
-  ): Promise<void> {
-    if (state.finished) return;
-    state.finished = true;
-    try { state.player?.stop(); } catch { /* ignore */ }
-    if (!(await this.stopAndFlush(state, input))) return;
-    this.clearUi(state);
-    await this.teardown(state);
-
-    context.flushUser();
-    context.flushAssistant();
-    if (context.turns.length === 0) {
-      this.deps.ui.notify("Nothing was captured from the conversation.", "info");
-      return;
-    }
-
-    const transcript = buildSummarizeInput(context.turns);
-    const summary = await this.runModel(SUMMARIZE_SYSTEM_PROMPT, transcript, buildTranscriptFallback(context.turns));
-    this.deps.ui.paste(summary);
-  }
-
-  /** Run the summary model with a raw-text fallback on any failure. */
-  private async runModel(systemPrompt: string, userInput: string, fallback: string): Promise<string> {
+  /**
+   * Run the formatting model. Returns the raw fallback on any model failure,
+   * or undefined when the run was cancelled (nothing must be pasted).
+   */
+  private async runModel(state: ActiveVoice, systemPrompt: string, userInput: string, fallback: string): Promise<string | undefined> {
     const config = this.deps.config;
     const model = this.deps.registry.find(config.provider, config.summaryModel);
     if (!model) {
-      this.deps.ui.notify(
-        `Summary model "${config.summaryModel}" not found on provider "${config.provider}" — pasting raw text instead.`,
+      this.notify(
+        `Formatting model "${config.summaryModel}" not found on provider "${config.provider}" — pasting the raw transcript instead.`,
         "warning",
       );
       return fallback;
     }
+    const signal = state.abort.signal;
+    let message: AssistantMessage;
     try {
-      const message = await this.deps.registry.complete(model, {
-        systemPrompt,
-        messages: [{ role: "user", content: [{ type: "text", text: userInput }] }],
-      });
-      const text = this.deps.extractText(message).trim();
-      if (!text) {
-        this.deps.ui.notify("Summary model returned an empty result — pasting raw text instead.", "warning");
-        return fallback;
-      }
-      return text;
+      message = await this.deps.registry.complete(
+        model,
+        {
+          systemPrompt,
+          messages: [{ role: "user", content: [{ type: "text", text: userInput }], timestamp: Date.now() }],
+        },
+        { signal },
+      );
     } catch (error) {
-      this.deps.ui.notify(
-        `Summary model failed (${error instanceof Error ? error.message : String(error)}) — pasting raw text instead.`,
+      if (signal.aborted || this.isCancelled(state)) return undefined;
+      this.notify(`Formatting model failed (${errorText(error)}) — pasting the raw transcript instead.`, "warning");
+      return fallback;
+    }
+    if (signal.aborted || this.isCancelled(state)) return undefined;
+    if (message.stopReason !== "stop") {
+      this.notify(
+        `Formatting model failed (${message.errorMessage ?? message.stopReason}) — pasting the raw transcript instead.`,
         "warning",
       );
       return fallback;
     }
+    const text = messageText(message.content);
+    if (!text) {
+      this.notify("Formatting model returned an empty result — pasting the raw transcript instead.", "warning");
+      return fallback;
+    }
+    return text;
   }
 
-  private cancel(message: string): void {
-    const state = this.active;
-    if (!state) return;
-    state.finished = true;
-    state.flushing = false;
-    this.clearUi(state);
-    void this.teardown(state);
-    state.stopResolve?.();
-    this.deps.ui.notify(message, "info");
+  private cancel(state: ActiveVoice, message: string, level: "info" | "warning" = "info"): void {
+    if (state.cancelled) return;
+    state.cancelled = true;
+    state.abort.abort();
+    this.end(state);
+    this.notify(message, level);
   }
 
-  private clearUi(state: ActiveVoice): void {
+  /** Stop every resource of the run. Does not touch the active slot or the UI. */
+  private release(state: ActiveVoice): void {
     if (state.watchdog) clearInterval(state.watchdog);
-    this.deps.ui.setWidget(undefined);
-    this.deps.ui.setStatus(undefined);
-  }
-
-  private async teardown(state: ActiveVoice): Promise<void> {
-    if (state.watchdog) clearInterval(state.watchdog);
+    state.watchdog = undefined;
     try { state.recorder?.stop(); } catch { /* ignore */ }
     try { state.player?.stop(); } catch { /* ignore */ }
     try { state.session?.close(); } catch { /* ignore */ }
     state.stopResolve?.();
-    if (this.active === state) this.active = null;
+  }
+
+  /** Release resources and, if this run still owns the controller, free it and clear the UI. */
+  private end(state: ActiveVoice): void {
+    this.release(state);
+    if (this.active === state) {
+      this.active = null;
+      this.setWidget(undefined);
+      this.setStatus(undefined);
+    }
   }
 }
 
-function formatSeconds(seconds: number): string {
-  return seconds >= 60 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds)}s`;
+function cancelMessage(state: ActiveVoice): string {
+  if (state.mode === "read") return "Reading stopped.";
+  if (state.phase === "formatting") return "Formatting cancelled; nothing was pasted.";
+  return "Voice cancelled.";
 }
 
-function buildTranscriptFallback(turns: TranscriptTurn[]): string {
-  return turns.map((turn) => `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`).join("\n");
+function describeClose(code: number, reason: string): string {
+  return reason ? `${code}: ${reason}` : String(code);
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Human-readable duration for the listening widget. */
+export function formatSeconds(seconds: number): string {
+  if (seconds < 60) return `${Number(seconds.toFixed(1))}s`;
+  const rounded = Math.round(seconds);
+  return rounded % 60 === 0 ? `${rounded / 60} min` : `${rounded}s`;
 }

@@ -2,7 +2,7 @@
  * Live smoke test against the real OpenAI realtime API.
  * Requires a valid token in ~/.pi/agent/auth.json for the provider below.
  *
- * Usage: PI_VOICE_SMOKE=*** node test/smoke-real.mjs [provider] [voiceModel]
+ * Usage: PI_VOICE_SMOKE=1 node test/smoke-real.mjs [provider] [voiceModel]
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,7 +27,7 @@ if (!token) {
 const { RealtimeVoiceSession } = await import("../extensions/realtime.ts");
 
 let audioBytes = 0;
-let transcript = "";
+let responseStatus = "";
 let failed = false;
 
 const session = await RealtimeVoiceSession.connect({
@@ -39,7 +39,7 @@ const session = await RealtimeVoiceSession.connect({
   outputModalities: ["audio"],
   handlers: {
     onAudioChunk: (pcm) => { audioBytes += pcm.length; },
-    onAssistantTranscriptDelta: (text) => { transcript += text; },
+    onResponseDone: (status, error) => { responseStatus = status; if (status !== "completed") console.error("[response]", status, error ?? ""); },
     onError: (message) => { console.error("[error]", message); failed = true; },
   },
 });
@@ -48,16 +48,16 @@ console.log("connected; asking the voice model for a greeting…");
 session.sayText("Say hello in one short sentence.");
 
 const deadline = Date.now() + 30000;
-while (Date.now() < deadline && (audioBytes === 0 || !transcript) && !failed) {
+while (Date.now() < deadline && !responseStatus && !failed) {
   await new Promise((resolve) => setTimeout(resolve, 250));
 }
 
 session.close();
 
-console.log("transcript:", JSON.stringify(transcript.trim()));
+console.log("response status:", responseStatus || "(none)");
 console.log("audio bytes:", audioBytes);
 
-if (failed || audioBytes === 0 || !transcript.trim()) {
+if (failed || audioBytes === 0 || responseStatus !== "completed") {
   console.error("SMOKE FAILED");
   process.exit(1);
 }
