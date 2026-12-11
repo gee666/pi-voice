@@ -11,6 +11,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "test:evergreen": "npm test && node --test test/voice.integration.mjs test/voice.e2e.mjs",
     "smoke": "node test/smoke-real.mjs"
   },
   "dependencies": {

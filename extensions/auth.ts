@@ -8,6 +8,7 @@ import type { PiVoiceConfig } from "./config.ts";
 export interface VoiceModelRegistry {
   /** Resolves to pi-ai `AuthResult`: the usable credentials live under `.auth`. */
   getProviderAuth(provider: string): Promise<AuthResult | undefined>;
+  getProvider?(provider: string): { baseUrl?: string } | undefined;
   find(provider: string, modelId: string): Model<Api> | undefined;
   /** Never rejects for model failures: errors come back as `stopReason: "error"`. */
   complete(model: Model<Api>, context: Context, options?: { signal?: AbortSignal }): Promise<AssistantMessage>;
@@ -44,7 +45,7 @@ function sanitizeHeaders(headers: Record<string, string | null> | undefined): Re
  * Works for OAuth (subscription) and API-key providers alike.
  */
 export async function resolveVoiceAuth(
-  registry: Pick<VoiceModelRegistry, "getProviderAuth">,
+  registry: Pick<VoiceModelRegistry, "getProviderAuth" | "getProvider">,
   provider: string,
 ): Promise<VoiceAuthResolution> {
   let auth: AuthResult["auth"] | undefined;
@@ -59,7 +60,7 @@ export async function resolveVoiceAuth(
   return {
     ok: true,
     token: auth.apiKey,
-    baseUrl: auth.baseUrl,
+    baseUrl: auth.baseUrl ?? registry.getProvider?.(provider)?.baseUrl,
     headers: sanitizeHeaders(auth.headers),
   };
 }
