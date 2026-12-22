@@ -209,11 +209,6 @@ export class VoiceController {
     return this.active !== null;
   }
 
-  /** Configured provider id (for startup warnings and diagnostics). */
-  get provider(): string {
-    return this.deps.config.provider;
-  }
-
   get mode(): VoiceMode | null {
     return this.active?.mode ?? null;
   }

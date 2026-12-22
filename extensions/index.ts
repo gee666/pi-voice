@@ -11,7 +11,6 @@ import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
 
 import { loadConfig } from "./config.ts";
-import { providerHasVoiceAuth } from "./auth.ts";
 import { RealtimeVoiceSession } from "./realtime.ts";
 import { AudioPlayer, MicRecorder } from "./audio.ts";
 import { VoiceController } from "./voice-flow.ts";
@@ -127,22 +126,6 @@ export default function (pi: ExtensionAPI) {
     shutDown = false;
     controller?.dispose();
     controller = buildController(ctx);
-    const provider = controller.provider;
-
-    // Warn early when the configured provider has no usable token.
-    void (async () => {
-      try {
-        const ok = await providerHasVoiceAuth(ctx.modelRegistry, provider);
-        if (!ok) {
-          safely(() => ctx.ui.notify(
-            `pi-voice: voice provider "${provider}" not found or its token is inactive. Set "provider" in pi-voice.json or log in to the provider.`,
-            "warning",
-          ));
-        }
-      } catch {
-        // Non-fatal: the command path reports the real error when used.
-      }
-    })();
 
     if (ctx.mode === "tui" && !keyUnsub) {
       keyUnsub = ctx.ui.onTerminalInput((data: string) => {

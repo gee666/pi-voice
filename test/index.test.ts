@@ -78,6 +78,21 @@ test("extension subscribes to session lifecycle events", () => {
   assert.ok(pi.events.has("session_shutdown"));
 });
 
+test("voice resolves credentials on demand, not when a Pi session starts", async () => {
+  const pi = fakePi();
+  index(pi as never);
+  const f = fakeCtx();
+  let authCalls = 0;
+  f.ctx.modelRegistry.getProviderAuth = async () => { authCalls++; return undefined; };
+
+  await pi.events.get("session_start")!({ type: "session_start", reason: "startup" }, f.ctx);
+  assert.equal(authCalls, 0);
+  await pi.commands.get("voice:prompt")!.handler("", f.ctx);
+  assert.equal(authCalls, 1);
+  assert.ok(f.notifications.some((n) => /Voice provider not found/.test(n)));
+  await pi.events.get("session_shutdown")!({ type: "session_shutdown", reason: "quit" }, f.ctx);
+});
+
 test("classifyVoiceKey understands legacy and kitty-protocol Enter/Escape", () => {
   assert.equal(classifyVoiceKey("\r"), "enter");
   assert.equal(classifyVoiceKey("\x1b"), "escape");

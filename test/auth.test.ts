@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { deriveRealtimeUrl, providerHasVoiceAuth, resolveVoiceAuth } from "../extensions/auth.ts";
+import { deriveRealtimeUrl, resolveVoiceAuth } from "../extensions/auth.ts";
 
 function fakeRegistry(auth: Record<string, { apiKey?: string; baseUrl?: string; headers?: Record<string, string | null> } | undefined>) {
   return {
@@ -44,13 +44,6 @@ test("resolveVoiceAuth turns registry errors into messages", async () => {
   const result = await resolveVoiceAuth(registry, "openai-codex");
   assert.equal(result.ok, false);
   assert.match(result.error ?? "", /registry exploded/);
-});
-
-test("providerHasVoiceAuth mirrors resolveVoiceAuth", async () => {
-  const ok = await providerHasVoiceAuth(fakeRegistry({ openai: { apiKey: "x" } }), "openai");
-  assert.equal(ok, true);
-  const missing = await providerHasVoiceAuth(fakeRegistry({}), "openai");
-  assert.equal(missing, false);
 });
 
 test("deriveRealtimeUrl for known OpenAI providers", () => {

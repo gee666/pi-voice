@@ -87,8 +87,8 @@ when a session starts, so run `/reload` after editing it.
   URL, set `realtime-url`. pi-voice never sends another provider's token to OpenAI.
   The endpoint must speak the OpenAI realtime protocol.
 
-If the configured provider has no usable token, pi-voice warns *"Voice provider not
-found"* at startup and when a voice command runs.
+pi-voice only resolves credentials when a voice command needs to connect. If the
+configured provider has no usable token, it warns *"Voice provider not found"*.
 
 ## How it works
 

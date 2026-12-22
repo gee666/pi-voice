@@ -65,15 +65,6 @@ export async function resolveVoiceAuth(
   };
 }
 
-/** True when the provider has a usable token (for startup warnings). */
-export async function providerHasVoiceAuth(
-  registry: Pick<VoiceModelRegistry, "getProviderAuth">,
-  provider: string,
-): Promise<boolean> {
-  const result = await resolveVoiceAuth(registry, provider);
-  return result.ok;
-}
-
 function withModel(base: string, model: string): string | undefined {
   try {
     const url = new URL(base.replace(/^http:/, "ws:").replace(/^https:/, "wss:"));

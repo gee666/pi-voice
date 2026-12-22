@@ -16,7 +16,7 @@ Read-aloud sends only the latest assistant text on the current branch to the voi
 - `registerCommand`, `session_start` and `session_shutdown`: command routing, per-session config, and cleanup.
 - `ctx.mode`, `ctx.ui.onTerminalInput`, `setWidget`, `setStatus`, `notify`, and `pasteToEditor`: mode-specific controls and output. `@earendil-works/pi-tui` parses legacy and kitty key events.
 - `ctx.sessionManager.getBranch()`: select the latest non-empty assistant text from the active branch.
-- `ctx.modelRegistry.getProviderAuth()` resolves credentials on each connection. If auth has no base URL, `getProvider()` supplies the configured provider URL. `find()` and `complete()` run the separate cleanup model on the same provider.
+- `ctx.modelRegistry.getProviderAuth()` resolves credentials only when opening a voice connection, so a Pi startup or session replacement doesn't trigger a voice OAuth refresh. If auth has no base URL, `getProvider()` supplies the configured provider URL. `find()` and `complete()` run the separate cleanup model on the same provider.
 - `ctx.cwd`, `ctx.isProjectTrusted()`, `CONFIG_DIR_NAME`, and `getAgentDir()` govern config search. Untrusted projects cannot redirect voice credentials through local config.
 
 ## Internal Pi APIs
