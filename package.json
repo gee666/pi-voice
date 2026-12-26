@@ -1,6 +1,6 @@
 {
   "name": "oira666_pi-voice",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Voice commands for pi: dictation and read-aloud via OpenAI realtime voice, using your existing pi provider tokens.",
   "type": "module",
   "license": "MIT",
